@@ -105,7 +105,7 @@ is refused even with a valid token.
 
 With `rest_auth/jwt`, `runAsUser` no longer has to match slurmrestd's uid, and slurmrestd may run in
 a container of its own, as long as the manager can open the socket. The user must exist on the Slurm
-nodes and be able to read what `script` runs. A user gets a token with `scontrol token
+nodes and be able to read `texeraHome`. A user gets a token with `scontrol token
 lifespan=<seconds>`.
 
 The token goes to the manager and stays in its memory. It is not written to the database, the job, or
@@ -136,6 +136,7 @@ so take care with any other client of this slurmrestd.
 | `runAsUser`, `runAsGroup` | slurmrestd's uid and gid, which units' jobs run as. |
 | `apiVersion` | The `v0.0.xx` slurmrestd serves: `slurmrestd -d list`. |
 | `jobJson` | The body of `POST /slurm/<apiVersion>/job/submit`. |
+| `texeraHome` | Where the computing-unit image's `/texera` is on every Slurm node. |
 | `unitAddressTemplate` | How the gateway reaches a unit; `{node}` becomes the Slurm node's name. |
 | `clusterAddress` | Where Slurm nodes reach this cluster: see [below](#reaching-the-cluster-from-a-slurm-node). |
 
@@ -144,9 +145,11 @@ Standards do not.
 
 ### The job JSON
 
-The job JSON decides everything about the job, including what runs: its `script` must start the
-computing-unit master. Users only choose a name. For example, on a cluster where the computing-unit
-image's contents are unpacked at `/opt/texera`:
+The job JSON decides everything about the job but what runs, and users only choose a name. The
+manager adds a script that starts the computing-unit master from `texeraHome`, where every Slurm
+node must have the computing-unit image's `/texera` directory, and a JDK 17 or later on the job's
+`PATH`. Python operators also need a `python3` with the packages in `amber/requirements.txt` and
+`amber/operator-requirements.txt`, on `PATH` or named by `UDF_PYTHON_PATH`. For example:
 
 ```yaml
 workflowComputingUnitManager:
@@ -166,11 +169,13 @@ workflowComputingUnitManager:
           "PATH=/usr/bin:/bin",
           "JAVA_OPTS=-Xmx16g",
           "STORAGE_JDBC_URL=jdbc:postgresql://db.hpc.example.edu:5432/texera_db?currentSchema=texera_db,public"
-        ],
-        "script": "#!/bin/bash\nmkdir -p \"/tmp/cu-$TEXERA_CU_ID\" && cd \"/tmp/cu-$TEXERA_CU_ID\"\nexec /opt/texera/amber/bin/computing-unit-master\n"
+        ]
       }}
 ```
 
+- **Script.** The unit runs in `texera-cu-<id>/amber` under `current_working_directory`, which links
+  to `texeraHome/amber` and holds the unit's logs, so `texeraHome` can be read-only and shared.
+  A `script` of your own replaces the manager's.
 - **Environment.** The manager adds to `job.environment` what a unit needs, as it does for a pod:
   storage endpoints and credentials, `TEXERA_CU_ID`, and the owner's `USER_JWT_TOKEN`. Its addresses
   are cluster-internal unless `clusterAddress` is set. Your entries win, except for `TEXERA_CU_ID`
@@ -181,7 +186,7 @@ workflowComputingUnitManager:
   user is never routed to the other unit, but it will fail when it cannot bind those ports.
 - **Network.** The gateway must reach each node on 8085, resolving the name in
   `unitAddressTemplate`.
-- **Workspace.** The working directory must be writable, and unique per unit if nodes share it.
+- **Workspace.** `current_working_directory` must be writable on the node.
 - **Time limit.** The idle sweep (`KUBERNETES_COMPUTING_UNIT_IDLE_CLEANUP_ENABLED`) only covers
   Kubernetes units, so `time_limit` is what bounds a forgotten unit.
 

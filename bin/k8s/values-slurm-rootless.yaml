@@ -57,8 +57,7 @@ workflowComputingUnitManager:
           "PATH=/opt/texera/jre/bin:/usr/bin:/bin",
           "JAVA_HOME=/opt/texera/jre",
           "JAVA_OPTS=-Xmx1g"
-        ],
-        "script": "#!/bin/bash\nD=/tmp/texera-cu-$TEXERA_CU_ID/amber\nmkdir -p \"$D/logs\" && cd \"$D\"\nfor f in /opt/texera/amber/*; do ln -sf \"$f\" .; done\nexec bin/computing-unit-master\n"
+        ]
       }}
 
 lakefs:

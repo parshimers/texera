@@ -31,6 +31,7 @@ object ComputingUnitConfig {
   val slurmSocketPath: String = conf.getString("computing-unit.slurm.socket-path")
   val slurmApiVersion: String = conf.getString("computing-unit.slurm.api-version")
   val slurmJobJson: String = conf.getString("computing-unit.slurm.job-json")
+  val slurmTexeraHome: String = conf.getString("computing-unit.slurm.texera-home")
   val slurmUnitAddressTemplate: String =
     conf.getString("computing-unit.slurm.unit-address-template")
   val slurmRequestTimeoutSeconds: Int = conf.getInt("computing-unit.slurm.request-timeout-seconds")

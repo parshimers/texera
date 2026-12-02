@@ -324,12 +324,14 @@ workflowComputingUnitManager:
     runAsGroup: 1001
     # The data_parser version in slurmrestd's URLs: see `slurmrestd -d list`.
     apiVersion: v0.0.42
-    # The body of POST /slurm/<apiVersion>/job/submit, as a string. It decides everything about
-    # the job, including what runs: its script must start the computing-unit master. The manager
-    # adds to job.environment what a unit needs, and its entries win over those additions, which
-    # is how to give a Slurm node addresses of your own. Rendering the chart fails if this is not
-    # valid JSON.
+    # The body of POST /slurm/<apiVersion>/job/submit, as a string: partition, resources, time
+    # limit and anything else the job needs. The manager adds to job.environment what a unit needs,
+    # and its entries win over those additions, which is how to give a Slurm node addresses of your
+    # own. Leave out job.script and the manager writes one that starts the unit from texeraHome.
+    # Rendering the chart fails if this is not valid JSON.
     jobJson: ""
+    # Where the computing-unit image's /texera directory is unpacked on every Slurm node.
+    texeraHome: /opt/texera
     # The address Slurm nodes reach this cluster's LoadBalancer services at; on k3s, any node's IP
     # address. Slurm nodes cannot use cluster-internal names, so setting this publishes PostgreSQL,
     # Lakekeeper, the object store, LakeFS and the file service as LoadBalancer services, gives

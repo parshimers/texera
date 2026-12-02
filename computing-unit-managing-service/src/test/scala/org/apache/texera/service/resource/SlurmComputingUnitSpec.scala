@@ -38,6 +38,7 @@ import org.apache.texera.service.util.{
   InvalidSlurmCredentials,
   InvalidSlurmJobJson,
   SlurmCredentialStore,
+  SlurmJobRequest,
   SlurmRequestFailure,
   SlurmRestClient,
   SlurmTokenRejected,
@@ -131,6 +132,7 @@ class SlurmComputingUnitSpec
       (_, _) => (),
       enabled,
       template,
+      "/srv/texera",
       fake.client,
       Map("S3" -> "from-manager", "JDBC" -> "jdbc:manager")
     )
@@ -210,6 +212,17 @@ class SlurmComputingUnitSpec
   }
 
   // The gateway refuses a unit with no recorded address, which is right until it has a node.
+
+  it should "give a job JSON without a script one that runs the unit from the installation" in {
+    val created =
+      resource(template = """{"job":{"partition":"debug"}}""").createWorkflowComputingUnit(
+        params(),
+        owner
+      )
+
+    (slurm.submitted.head \ "job" \ "script").as[String] shouldBe
+      SlurmJobRequest.script(created.computingUnit.getCuid, "/srv/texera")
+  }
   it should "report a queued job as Pending with no address, and say what it waits for" in {
     val created = resource().createWorkflowComputingUnit(params(), owner)
     created.status shouldBe "Pending"

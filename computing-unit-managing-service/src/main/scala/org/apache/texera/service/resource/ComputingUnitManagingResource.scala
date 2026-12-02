@@ -525,6 +525,7 @@ class ComputingUnitManagingResource(
     // the environment fails on a deployment missing required variables, which only matters here.
     slurmEnabled: Boolean = ComputingUnitConfig.slurmComputingUnitEnabled,
     slurmJobJson: String = ComputingUnitConfig.slurmJobJson,
+    slurmTexeraHome: String = ComputingUnitConfig.slurmTexeraHome,
     slurm: => SlurmRestClient = SlurmRestClient,
     slurmUnitEnv: => Map[String, Any] = computingUnitEnvironmentVariables
 ) {
@@ -681,7 +682,7 @@ class ComputingUnitManagingResource(
         if (param.uri.forall(_.trim.isEmpty))
           throw new ForbiddenException("URI is required for local computing units")
 
-      // The job JSON decides everything a Kubernetes unit asks of its user, including what runs.
+      // The job JSON decides everything a Kubernetes unit asks of its user.
       case WorkflowComputingUnitTypeEnum.slurm =>
         if (param.iid.isDefined)
           throw new ForbiddenException("Slurm computing units cannot start from a curated image.")
@@ -847,7 +848,8 @@ class ComputingUnitManagingResource(
             Map(
               EnvironmentalVariable.ENV_CU_ID -> cuid,
               EnvironmentalVariable.ENV_USER_JWT_TOKEN -> userToken
-            )
+            ),
+            slurmTexeraHome
           ),
           slurmCredentials
         )

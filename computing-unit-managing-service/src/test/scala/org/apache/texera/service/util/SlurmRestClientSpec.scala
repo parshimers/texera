@@ -24,6 +24,8 @@ import org.scalatest.matchers.should.Matchers
 import play.api.libs.json.{JsObject, JsString, Json}
 
 import java.io.IOException
+import java.nio.file.{Files, LinkOption}
+import scala.sys.process.Process
 
 class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
 
@@ -220,7 +222,8 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"partition":"gpu","cpus_per_task":4,"environment":["PATH=/usr/bin"],
         |"script":"#!/bin/bash\nrun"},"extra":1}""".stripMargin
 
-    val built = SlurmJobRequest.build(template, 9, Map("A" -> "1", "B" -> 2), Map("ID" -> "9"))
+    val built =
+      SlurmJobRequest.build(template, 9, Map("A" -> "1", "B" -> 2), Map("ID" -> "9"), "/opt")
 
     (built \ "extra").as[Int] shouldBe 1
     val job = (built \ "job").as[JsObject]
@@ -241,7 +244,8 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"environment":["STORAGE_JDBC_URL=jdbc:postgresql://db.hpc:5432/x"]}}""",
       9,
       Map("STORAGE_JDBC_URL" -> "jdbc:postgresql://texera-postgresql:5432/x"),
-      Map.empty
+      Map.empty,
+      "/opt/texera"
     )
     (built \ "job" \ "environment").as[Seq[String]] shouldBe Seq(
       "STORAGE_JDBC_URL=jdbc:postgresql://db.hpc:5432/x"
@@ -255,7 +259,8 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"environment":["STORAGE_S3_ENDPOINT=http://published","STORAGE_S3_ENDPOINT=http://own"]}}""",
       9,
       Map.empty,
-      Map.empty
+      Map.empty,
+      "/opt/texera"
     )
     (built \ "job" \ "environment").as[Seq[String]] shouldBe Seq(
       "STORAGE_S3_ENDPOINT=http://own"
@@ -267,7 +272,8 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"environment":["USER_JWT_TOKEN=shared"]}}""",
       9,
       Map.empty,
-      Map("USER_JWT_TOKEN" -> "owner")
+      Map("USER_JWT_TOKEN" -> "owner"),
+      "/opt/texera"
     )
     (built \ "job" \ "environment").as[Seq[String]] shouldBe Seq("USER_JWT_TOKEN=owner")
   }
@@ -277,16 +283,47 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"environment":["OPTS=-Da=b -Dc=d"]}}""",
       9,
       Map.empty,
-      Map.empty
+      Map.empty,
+      "/opt/texera"
     )
     (built \ "job" \ "environment").as[Seq[String]] shouldBe Seq("OPTS=-Da=b -Dc=d")
   }
 
   it should "name the job after the unit, unless the administrator named it" in {
-    val named = SlurmJobRequest.build("""{"job":{"name":"mine"}}""", 9, Map.empty, Map.empty)
+    val named =
+      SlurmJobRequest.build("""{"job":{"name":"mine"}}""", 9, Map.empty, Map.empty, "/opt")
     (named \ "job" \ "name").get shouldBe JsString("mine")
-    val unnamed = SlurmJobRequest.build("""{"job":{}}""", 9, Map.empty, Map.empty)
+    val unnamed = SlurmJobRequest.build("""{"job":{}}""", 9, Map.empty, Map.empty, "/opt")
     (unnamed \ "job" \ "name").get shouldBe JsString("texera-computing-unit-9")
+  }
+
+  it should "run the unit from the installation, unless the administrator wrote a script" in {
+    val own = SlurmJobRequest.build("""{"job":{"script":"mine"}}""", 9, Map.empty, Map.empty, "/x")
+    (own \ "job" \ "script").get shouldBe JsString("mine")
+    val generated = SlurmJobRequest.build("""{"job":{}}""", 9, Map.empty, Map.empty, "/x")
+    (generated \ "job" \ "script").get shouldBe JsString(SlurmJobRequest.script(9, "/x"))
+  }
+
+  "SlurmJobRequest.script" should "start the master in an amber directory of the unit's own" in {
+    val root = Files.createTempDirectory("slurm-script-spec")
+    val home = root.resolve("it's home")
+    val bin = Files.createDirectories(home.resolve("amber").resolve("bin"))
+    Files.createDirectories(home.resolve("amber").resolve("lib"))
+    val master = bin.resolve("computing-unit-master")
+    Files.writeString(master, "#!/bin/bash\npwd -P\nls\n")
+    master.toFile.setExecutable(true)
+    val jobDir = Files.createDirectories(root.resolve("job"))
+    val runScript =
+      () => Process(Seq("bash", "-c", SlurmJobRequest.script(9, s"$home/")), jobDir.toFile).!!
+
+    val firstRun = runScript().linesIterator.toList
+    // Slurm runs a requeued job's script again in the same working directory.
+    runScript().linesIterator.toList shouldBe firstRun
+
+    val unitDir = jobDir.resolve("texera-cu-9").resolve("amber")
+    firstRun shouldBe Seq(unitDir.toRealPath().toString, "bin", "lib", "logs")
+    Files.isDirectory(unitDir.resolve("logs"), LinkOption.NOFOLLOW_LINKS) shouldBe true
+    Files.readSymbolicLink(unitDir.resolve("lib")) shouldBe home.resolve("amber").resolve("lib")
   }
 
   it should "reject JSON an administrator could only have meant differently" in {
@@ -306,7 +343,8 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
           template,
           9,
           Map.empty,
-          Map.empty
+          Map.empty,
+          "/opt/texera"
         )
       }
     }

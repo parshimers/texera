@@ -98,6 +98,7 @@ object SlurmJobRequest {
     * The administrator's job JSON with this unit's additions. The administrator's environment
     * overrides the unit's, because the manager's addresses are cluster-internal and a Slurm node
     * usually needs others. `identity` says which unit and user this is and always applies.
+    * Without a script of the administrator's, the job runs the unit from `texeraHome`.
     *
     * The parse failure is deliberately not repeated: its message quotes the source, and the job
     * JSON can hold credentials.
@@ -106,7 +107,8 @@ object SlurmJobRequest {
       jobJson: String,
       cuid: Int,
       unitEnv: Map[String, Any],
-      identity: Map[String, Any]
+      identity: Map[String, Any],
+      texeraHome: String
   ): JsObject = {
     val template = Try(Json.parse(jobJson)).toOption
       .collect { case obj: JsObject => obj }
@@ -123,8 +125,33 @@ object SlurmJobRequest {
     val named =
       if (job.keys.contains("name")) job
       else job + ("name" -> JsString(s"texera-computing-unit-$cuid"))
-    template + ("job" -> (named + ("environment" -> Json.toJson(environment))))
+    val scripted =
+      if (named.keys.contains("script")) named
+      else named + ("script" -> JsString(script(cuid, texeraHome)))
+    template + ("job" -> (scripted + ("environment" -> Json.toJson(environment))))
   }
+
+  /**
+    * Runs the computing-unit master from the computing-unit image's /texera, unpacked at
+    * `texeraHome` on the node.
+    *
+    * The master's working directory must be named `amber`, and it writes its logs there. The
+    * installation is shared by every unit and usually read-only, so each unit gets an `amber`
+    * directory of its own, in the job's working directory, linking to the installation's contents.
+    */
+  def script(cuid: Int, texeraHome: String): String = {
+    val amber = shellQuote(s"${texeraHome.stripSuffix("/")}/amber")
+    s"""#!/bin/bash
+       |set -eu
+       |unit="$$PWD/texera-cu-$cuid/amber"
+       |mkdir -p "$$unit/logs"
+       |ln -sfn -t "$$unit" $amber/*
+       |cd "$$unit"
+       |exec bin/computing-unit-master
+       |""".stripMargin
+  }
+
+  private def shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
   private def administratorEnvironment(job: JsObject): Map[String, String] =
     (job \ "environment").toOption.fold(Map.empty[String, String]) { value =>
