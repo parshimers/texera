@@ -24,12 +24,15 @@ Refer to https://github.com/Texera/texera/wiki/Install-Texera for details.
 ## Allocating computing units with Slurm
 
 With `workflowComputingUnitManager.slurm.enabled`, users can choose **Slurm** as a computing-unit
-type. The computing-unit manager submits each unit as a Slurm job through slurmrestd's unix socket,
-and the gateway routes to the node Slurm chose.
+type. The computing-unit manager submits each unit as a Slurm job through slurmrestd's unix socket.
+The job runs the computing-unit image in a container on the node Slurm chose, and the gateway routes
+to that node.
 
 ```
-browser -> gateway -> computing unit on a Slurm node, once Slurm reports the job running
-             ^
+browser -> gateway -> computing unit's container on a Slurm node, once Slurm reports the job running
+             ^                    |
+             |                    | PostgreSQL, Lakekeeper, object store, LakeFS, file service
+             |                    v at slurm.clusterAddress
              | the unit's recorded address
              |
 computing-unit manager -- socket (hostPath) --> slurmrestd -> slurmctld -> job
@@ -51,9 +54,10 @@ requirements. A request answered `401` means one of them is unmet, and the manag
 - slurmrestd must not run in a container of its own, even with the right uid. In its own PID
   namespace it cannot see the pod's pid, and refuses it.
 
-On **rootless k3s** a pod's uid is not the uid slurmrestd sees, because the pod runs in a user
-namespace. With the usual `/etc/subuid` entry starting at 100000, uid `n` in a pod appears on the
-host as `100000 + n - 1`, and only those uids and the uid running k3s can be matched at all. Either:
+On **rootless k3s or k3d** a pod's uid is not the uid slurmrestd sees, because the pod runs in a
+user namespace. With the usual `/etc/subuid` entry starting at 100000, uid `n` in a pod appears on
+the host as `100000 + n - 1`, and only those uids and the user running k3s, or the rootless podman
+or docker under k3d, can be matched at all. Either:
 
 - Keep `runAsUser: 1001`, and run slurmrestd as host uid 101000. Jobs run as that uid, which must
   exist on the Slurm nodes.
@@ -71,13 +75,70 @@ Rootless k3s also shapes the rest of the setup:
 - A service port below 1024 gains 10000: the gateway's port 80 becomes 10080, which browsers refuse
   to open by default.
 
-[`values-slurm-rootless.yaml`](values-slurm-rootless.yaml) is a working overlay for this setup, with
-Slurm on the k3s host:
+### On rootless k3d
+
+k3d's nodes are containers, so a hostPath names a path inside the node's container, and only ports
+given to k3d's load balancer reach the host. Create the cluster with the socket's directory mounted
+into the server, and a port on the head node's private address for each service that
+`slurm.clusterAddress` publishes:
 
 ```bash
-sed 's/192.0.2.10/<host address>/' bin/k8s/values-slurm-rootless.yaml > slurm.yaml
+export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock   # for rootless podman
+published=()
+for port in 5432 8181 8000 9092 9000; do
+  published+=(--port "192.0.2.10:$port:$port@loadbalancer")
+done
+k3d cluster create texera --agents 0 \
+  --k3s-arg "--disable=traefik@server:0" \
+  --k3s-arg "--kubelet-arg=feature-gates=KubeletInUserNamespace=true@server:*" \
+  --port "8080:80@loadbalancer" "${published[@]}" \
+  --volume /srv/slurmrestd:/srv/slurmrestd@server:0
+```
+
+- The ports are PostgreSQL, Lakekeeper, LakeFS, the file service and the object store, at the chart's
+  defaults. A unit fails when it cannot reach one, and the cluster's own pods use the object store's
+  too (see [below](#reaching-the-cluster-from-a-slurm-node)). `k3d cluster edit texera --port-add`
+  adds one later, recreating the load balancer.
+- Binding them to the private address keeps them, and their default credentials, off other networks.
+  The gateway's port goes wherever users reach it.
+- Without `KubeletInUserNamespace`, k3s exits at start in rootless podman's user namespace, unable
+  to open `/dev/kmsg`.
+- The gateway needs no DNS for the compute nodes: by default `unitAddressTemplate` gives it each
+  node's `NodeAddr`. With `{node}` instead, names resolve as the head node resolves them, through
+  podman's DNS. `--host-alias` is no substitute: k3s drops its entries from CoreDNS whenever the
+  server's address changes, which under rootless podman is every restart.
+- After restarting the server container, restart `k3d-texera-serverlb` too, or use
+  `k3d cluster stop`/`start`: the load balancer keeps the server's old address, and the API and every
+  published port stop answering.
+- With a single server, `slurm.nodeSelector` can stay empty.
+
+[`values-slurm-rootless.yaml`](values-slurm-rootless.yaml) is a working overlay for this setup, with
+slurmrestd on the head node and units on compute nodes:
+
+```bash
+sed 's/192.0.2.10/<head node address>/' bin/k8s/values-slurm-rootless.yaml > slurm.yaml
 bin/k8s/install.sh -f slurm.yaml
 ```
+
+### On the compute nodes
+
+A unit's job runs the computing-unit image with `slurm.containerRuntime`, as the job's Slurm user.
+Every node needs:
+
+- **The runtime, usable by that user.** For docker that means the `docker` group, which is root on
+  the node in all but name: see [Isolation](#isolation). Rootless podman instead needs the user's
+  `/etc/subuid` and `/etc/subgid` entries, and an `XDG_RUNTIME_DIR` that a batch job does not get by
+  default: set one in `job.environment`.
+- **That membership, as the job sees it.** Since 23.11 slurmctld looks up a job's supplementary groups
+  on its own host and sends them along, so a `docker` group that only the compute nodes have never
+  reaches the job, and docker answers `permission denied while trying to connect to the Docker daemon
+  socket`. Either give the user the same membership, with the same gid, where slurmctld runs, or set
+  `LaunchParameters=disable_send_gids` in `slurm.conf` so that each node looks the groups up itself.
+- **The image.** `slurm.image`, by default the image Kubernetes units run, which nodes pull as
+  `slurm.imagePullPolicy` says, by default as Kubernetes units do (`KUBERNETES_IMAGE_PULL_POLICY`,
+  `IfNotPresent` in `values.yaml`). With a tag that moves, such as `latest`, `IfNotPresent` keeps
+  whichever image a node pulled first: use `Always` there. A unit counts as `Running` once Slurm
+  starts its job, so the first unit on a node only answers once the image has been pulled.
 
 ### Using each user's Slurm token instead
 
@@ -105,7 +166,7 @@ is refused even with a valid token.
 
 With `rest_auth/jwt`, `runAsUser` no longer has to match slurmrestd's uid, and slurmrestd may run in
 a container of its own, as long as the manager can open the socket. The user must exist on the Slurm
-nodes and be able to read `texeraHome`. A user gets a token with `scontrol token
+nodes and be able to use the container runtime there. A user gets a token with `scontrol token
 lifespan=<seconds>`.
 
 The token goes to the manager and stays in its memory. It is not written to the database, the job, or
@@ -136,8 +197,9 @@ so take care with any other client of this slurmrestd.
 | `runAsUser`, `runAsGroup` | slurmrestd's uid and gid, which units' jobs run as. |
 | `apiVersion` | The `v0.0.xx` slurmrestd serves: `slurmrestd -d list`. |
 | `jobJson` | The body of `POST /slurm/<apiVersion>/job/submit`. |
-| `texeraHome` | Where the computing-unit image's `/texera` is on every Slurm node. |
-| `unitAddressTemplate` | How the gateway reaches a unit; `{node}` becomes the Slurm node's name. |
+| `containerRuntime` | `docker` or `podman`: what runs a unit's image on a Slurm node. |
+| `image`, `imagePullPolicy` | The image a unit runs, and when a node pulls it. Empty means those of Kubernetes units. |
+| `unitAddressTemplate` | How the gateway reaches a unit: `{address}` becomes the node's `NodeAddr` (its name when none is set), `{node}` its name. `{address}` costs a request to slurmrestd per running unit per listing. |
 | `clusterAddress` | Where Slurm nodes reach this cluster: see [below](#reaching-the-cluster-from-a-slurm-node). |
 
 The hostPath needs a release namespace that admits it: the `baseline` and `restricted` Pod Security
@@ -146,10 +208,7 @@ Standards do not.
 ### The job JSON
 
 The job JSON decides everything about the job but what runs, and users only choose a name. The
-manager adds a script that starts the computing-unit master from `texeraHome`, where every Slurm
-node must have the computing-unit image's `/texera` directory, and a JDK 17 or later on the job's
-`PATH`. Python operators also need a `python3` with the packages in `amber/requirements.txt` and
-`amber/operator-requirements.txt`, on `PATH` or named by `UDF_PYTHON_PATH`. For example:
+manager adds a script that runs the unit's image on the node. For example:
 
 ```yaml
 workflowComputingUnitManager:
@@ -173,19 +232,24 @@ workflowComputingUnitManager:
       }}
 ```
 
-- **Script.** The unit runs in `texera-cu-<id>/amber` under `current_working_directory`, which links
-  to `texeraHome/amber` and holds the unit's logs, so `texeraHome` can be read-only and shared.
-  A `script` of your own replaces the manager's.
+- **Script.** The manager's script runs the image on the node's network, so the unit's ports are the
+  node's, and writes its output to the job's `standard_output`. With docker it gives the container the
+  job's CPUs and memory, which Slurm's cgroup does not reach, and it removes the container when the
+  job ends, which docker would otherwise keep running, holding those ports. A `script` of your own
+  replaces the manager's.
 - **Environment.** The manager adds to `job.environment` what a unit needs, as it does for a pod:
   storage endpoints and credentials, `TEXERA_CU_ID`, and the owner's `USER_JWT_TOKEN`. Its addresses
   are cluster-internal unless `clusterAddress` is set. Your entries win, except for `TEXERA_CU_ID`
-  and `USER_JWT_TOKEN`.
+  and `USER_JWT_TOKEN`. The container gets every entry, by name so that no value appears in the
+  script or on a command line, except those that describe the node and stay with the script:
+  `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `TMPDIR`, `HOSTNAME`, `JAVA_HOME`,
+  `LD_LIBRARY_PATH`, `XDG_RUNTIME_DIR`, `DOCKER_HOST` and `CONTAINER_HOST`.
 - **One unit per node.** A unit binds fixed ports (8085 and 2552), so the job JSON must keep units on
   separate nodes: `"shared": ["none"]` as above (`"exclusive": ["true"]` before `v0.0.42`), or a
   dedicated GRES. A job Slurm places on a node already hosting a unit is refused an address, so its
   user is never routed to the other unit, but it will fail when it cannot bind those ports.
-- **Network.** The gateway must reach each node on 8085, resolving the name in
-  `unitAddressTemplate`.
+- **Network.** The gateway must reach each node on 8085, at the address `unitAddressTemplate`
+  gives: by default the `NodeAddr` slurmctld itself uses.
 - **Workspace.** `current_working_directory` must be writable on the node.
 - **Time limit.** The idle sweep (`KUBERNETES_COMPUTING_UNIT_IDLE_CLEANUP_ENABLED`) only covers
   Kubernetes units, so `time_limit` is what bounds a forgotten unit.
@@ -216,12 +280,17 @@ in `job.environment`, and set `storage.s3.endpoint` to an address that works eve
 A Slurm unit does not have the isolation of a pod. Before offering this to mutually untrusting users,
 consider that:
 
-- With `rest_auth/local`, every unit runs as one Slurm user. A user's UDF can act on other units' jobs
-  (`scancel`), read their files on shared storage, and, on a node they share, read their environment.
-  With tokens each unit runs as its own user, which separates units from each other, but see below.
-- That environment holds the database and object-store credentials, the owner's token, and
-  `AUTH_JWT_SECRET`, the key that signs every user's Texera token. Anyone who can read it can forge a
-  token for any user, including an administrator. With tokens, that means every user who creates a unit,
+- With `rest_auth/local`, every unit runs as one Slurm user, and whoever can act as that user can act
+  on every unit's job and container. A UDF runs inside its unit's container, without that user's
+  Slurm credentials or files, but on the node's network, so it reaches whatever listens on the node,
+  its loopback included. With tokens each unit runs as its own user, which separates units from each
+  other, but see below.
+- With docker, the job's Slurm user is in the `docker` group, which can take over the node. With
+  tokens, that is every user who creates a unit. Rootless podman does not grant this.
+- A unit's environment holds the database and object-store credentials, the owner's token, and
+  `AUTH_JWT_SECRET`, the key that signs every user's Texera token. Anyone who can read it, which
+  includes the job's Slurm user and, through `docker inspect`, the `docker` group, can forge a token
+  for any user, including an administrator. With tokens, that means every user who creates a unit,
   through their own Slurm account, without needing a UDF. It is also stored in slurmctld's
   `StateSaveLocation` while the job exists, and in the accounting database if `AccountingStoreFlags`
   includes `job_env`.

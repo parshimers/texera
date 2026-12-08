@@ -38,10 +38,10 @@ import org.apache.texera.service.util.{
   InvalidSlurmCredentials,
   InvalidSlurmJobJson,
   SlurmCredentialStore,
-  SlurmJobRequest,
   SlurmRequestFailure,
   SlurmRestClient,
   SlurmTokenRejected,
+  SlurmUnitContainer,
   UnixSocketHttpResponse
 }
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach, LoneElement}
@@ -93,20 +93,27 @@ class SlurmComputingUnitSpec
     var lookupOf: Map[String, () => UnixSocketHttpResponse] = Map.empty
     var cancel: () => UnixSocketHttpResponse =
       () => UnixSocketHttpResponse(200, """{"status":[],"errors":[],"warnings":[]}""")
+    // A node's NodeAddr, which Slurm reports as its name when none is configured.
+    var nodeAddressOf: Map[String, String] = Map.empty
 
     val client = new SlurmRestClient(
       (method, path, body, headers) => {
         requests += ((method, path))
         headersSent += ((method, path.split("/").last, headers.toMap))
+        val last = path.split("/").last
         method match {
           case "POST" =>
             submitted += Json.parse(body.get).as[JsObject]
             submit()
-          case "GET" => lookupOf.getOrElse(path.split("/").last, lookup)()
+          case "GET" if path.contains("/node/") =>
+            val address = nodeAddressOf.getOrElse(last, last)
+            UnixSocketHttpResponse(200, s"""{"nodes":[{"name":"$last","address":"$address"}]}""")
+          case "GET" => lookupOf.getOrElse(last, lookup)()
           case _     => cancel()
         }
       },
-      "v0.0.42"
+      "v0.0.42",
+      nodeAddresses = true
     )
   }
 
@@ -132,7 +139,7 @@ class SlurmComputingUnitSpec
       (_, _) => (),
       enabled,
       template,
-      "/srv/texera",
+      SlurmUnitContainer.parse("docker", "registry.example/cu:1", "Always"),
       fake.client,
       Map("S3" -> "from-manager", "JDBC" -> "jdbc:manager")
     )
@@ -213,15 +220,19 @@ class SlurmComputingUnitSpec
 
   // The gateway refuses a unit with no recorded address, which is right until it has a node.
 
-  it should "give a job JSON without a script one that runs the unit from the installation" in {
-    val created =
-      resource(template = """{"job":{"partition":"debug"}}""").createWorkflowComputingUnit(
-        params(),
-        owner
-      )
+  it should "give a job JSON without a script one that runs the unit's image" in {
+    resource(template = """{"job":{"partition":"debug","environment":["PATH=/usr/bin"]}}""")
+      .createWorkflowComputingUnit(params(), owner)
 
-    (slurm.submitted.head \ "job" \ "script").as[String] shouldBe
-      SlurmJobRequest.script(created.computingUnit.getCuid, "/srv/texera")
+    val script = (slurm.submitted.head \ "job" \ "script").as[String]
+    script should include("docker run --rm --name \"$name\" --network host --pull always")
+    script should include("-e JDBC")
+    script should include("-e S3")
+    script should include("-e USER_JWT_TOKEN")
+    script should include("-e TEXERA_CU_ID")
+    script should not include "-e PATH"
+    script should not include "jdbc:manager"
+    script should endWith("'registry.example/cu:1' &\nwait $!\n")
   }
   it should "report a queued job as Pending with no address, and say what it waits for" in {
     val created = resource().createWorkflowComputingUnit(params(), owner)
@@ -305,6 +316,15 @@ class SlurmComputingUnitSpec
     unit.getUri shouldBe "node-7:8085"
     (Json.parse(unit.getResource) \ "nodeAddresses").as[Seq[String]] shouldBe Seq("node-7:8085")
     (Json.parse(unit.getResource) \ "slurmJobId").as[Long] shouldBe 101L
+  }
+
+  it should "route to the address Slurm reaches the node at, which need not be its name" in {
+    val created = resource().createWorkflowComputingUnit(params(), owner)
+    slurm.lookup = () => job("RUNNING", host = "node-7")
+    slurm.nodeAddressOf = Map("node-7" -> "10.0.0.7")
+
+    resource().listComputingUnits(owner).loneElement.computingUnit.getUri shouldBe "10.0.0.7:8085"
+    stored(created).getUri shouldBe "10.0.0.7:8085"
   }
 
   it should "follow a job requeued onto another node" in {

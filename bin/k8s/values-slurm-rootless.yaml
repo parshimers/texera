@@ -17,18 +17,18 @@
 
 
 # ---------------------------------------------------------------------------
-# Example overlay for rootless k3s with Slurm on the same host, so that computing
-# units can run as Slurm jobs next to the cluster. Replace 192.0.2.10 with the
-# host's address:
+# Example overlay for Texera on rootless k3d (or k3s) on a Slurm head node, with
+# computing units as Slurm jobs on compute nodes that reach the head node over a
+# private network. Replace 192.0.2.10 with the head node's address on that network,
+# and the partition with yours:
 #
-#   sed 's/192.0.2.10/<host address>/' bin/k8s/values-slurm-rootless.yaml > slurm.yaml
+#   sed 's/192.0.2.10/<head node address>/' bin/k8s/values-slurm-rootless.yaml > slurm.yaml
 #   bin/k8s/install.sh -f slurm.yaml
 #
-# On the host, before installing: k3s started with --disable=traefik, which would
-# otherwise hold the gateway's port; slurmrestd running as uid 101000 on a socket in
-# /srv/slurmrestd; that uid existing on the Slurm nodes; and the contents of the
-# computing-unit image at /opt/texera, with a JRE at /opt/texera/jre and the amber
-# directory at /opt/texera/amber. See "Allocating computing units with Slurm" in
+# Before installing: the k3d cluster created with the ports and volume in README.md;
+# slurmrestd on the head node, running as uid 101000 on a socket in /srv/slurmrestd;
+# that uid able to run docker on the compute nodes; and the compute node names
+# resolvable from the cluster. See "Allocating computing units with Slurm" in
 # README.md, including what publishing these services exposes.
 # ---------------------------------------------------------------------------
 
@@ -40,23 +40,19 @@ workflowComputingUnitManager:
   slurm:
     enabled: true
     clusterAddress: 192.0.2.10
-    # With Slurm on the k3s host, a unit is always at the host's address. Use {node} when Slurm has
-    # other nodes, and their names resolve from the gateway.
-    unitAddressTemplate: 192.0.2.10:8085
     jobJson: |
       {"job": {
-        "partition": "debug",
+        "partition": "compute",
         "shared": ["none"],
         "cpus_per_task": 2,
-        "memory_per_node": {"set": true, "number": 3000},
+        "memory_per_node": {"set": true, "number": 4000},
         "time_limit": {"set": true, "number": 240},
         "current_working_directory": "/tmp",
         "standard_output": "/tmp/texera-cu-%j.log",
         "standard_error": "/tmp/texera-cu-%j.log",
         "environment": [
-          "PATH=/opt/texera/jre/bin:/usr/bin:/bin",
-          "JAVA_HOME=/opt/texera/jre",
-          "JAVA_OPTS=-Xmx1g"
+          "PATH=/usr/bin:/bin",
+          "JAVA_OPTS=-Xmx2g"
         ]
       }}
 

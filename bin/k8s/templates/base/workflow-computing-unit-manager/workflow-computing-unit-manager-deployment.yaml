@@ -95,8 +95,16 @@ spec:
               value: {{ $slurm.apiVersion | quote }}
             - name: COMPUTING_UNIT_SLURM_JOB_JSON
               value: {{ include "texera.slurm.jobJson" . | quote }}
-            - name: COMPUTING_UNIT_SLURM_TEXERA_HOME
-              value: {{ $slurm.texeraHome | quote }}
+            - name: COMPUTING_UNIT_SLURM_CONTAINER_RUNTIME
+              value: {{ $slurm.containerRuntime | quote }}
+            {{- with $slurm.image }}
+            - name: COMPUTING_UNIT_SLURM_IMAGE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $slurm.imagePullPolicy }}
+            - name: COMPUTING_UNIT_SLURM_IMAGE_PULL_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             - name: COMPUTING_UNIT_SLURM_UNIT_ADDRESS_TEMPLATE
               value: {{ $slurm.unitAddressTemplate | quote }}
             {{- end }}

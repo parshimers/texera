@@ -29,12 +29,21 @@ import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import scala.util.Try
 
-/** What slurmrestd reports about a job, reduced to what decides a unit's status. */
+/**
+  * What slurmrestd reports about a job, reduced to what decides a unit's status and address.
+  * `nodeAddress` is the node's NodeAddr, read only by a client that looks up nodes.
+  */
 final case class SlurmJobSnapshot(
     states: Set[String],
     node: Option[String],
-    reason: Option[String]
-)
+    reason: Option[String],
+    nodeAddress: Option[String] = None
+) {
+
+  /** On its node, and neither still preparing it nor already ending. */
+  def isRunning: Boolean =
+    states("RUNNING") && !states("COMPLETING") && !states("CONFIGURING") && node.isDefined
+}
 
 sealed trait SlurmJobLookup
 final case class SlurmJobFound(job: SlurmJobSnapshot) extends SlurmJobLookup
@@ -92,13 +101,83 @@ object SlurmCredentialStore {
   def remove(cuid: Integer): Unit = byCuid.remove(cuid)
 }
 
+/**
+  * How a job runs its unit when the job JSON has no script: the unit's image, through a container
+  * runtime on the node. Only `parse` can make one, because each value ends up in the script.
+  */
+final class SlurmUnitContainer private (
+    val runtime: SlurmUnitContainer.Runtime,
+    val image: String,
+    val pullFlag: String
+) {
+  override def toString: String = s"SlurmUnitContainer(${runtime.command}, $image, $pullFlag)"
+}
+
+object SlurmUnitContainer {
+  sealed abstract class Runtime(val command: String)
+
+  /**
+    * dockerd owns the container rather than the job, so Slurm's cgroup neither limits nor kills
+    * it: the script gives it the job's allocation, and removes it when the job ends.
+    */
+  case object Docker extends Runtime("docker")
+
+  /** Rootless podman keeps the container in the job's cgroup, which already limits it. */
+  case object Podman extends Runtime("podman")
+
+  private val Runtimes = Seq(Docker, Podman)
+
+  // Kubernetes' names for the same choices, so that a deployment gives both kinds of unit one.
+  private val PullFlags = Map("Always" -> "always", "IfNotPresent" -> "missing", "Never" -> "never")
+
+  def parse(runtime: String, image: String, pullPolicy: String): SlurmUnitContainer = {
+    val chosen = Runtimes.find(_.command == runtime.trim).getOrElse {
+      throw InvalidSlurmUnitContainer(
+        s"the container runtime must be one of ${Runtimes.map(_.command).mkString(", ")}"
+      )
+    }
+    if (image.trim.isEmpty) throw InvalidSlurmUnitContainer("no image is set")
+    val pullFlag = PullFlags.getOrElse(
+      pullPolicy.trim,
+      throw InvalidSlurmUnitContainer(
+        s"the image pull policy must be one of ${PullFlags.keys.mkString(", ")}"
+      )
+    )
+    new SlurmUnitContainer(chosen, image.trim, pullFlag)
+  }
+}
+
 object SlurmJobRequest {
+
+  /**
+    * Names in job.environment that describe the node rather than the unit. The job's script needs
+    * them, and the unit's image sets its own, which the node's would break.
+    */
+  val NodeEnvironment: Set[String] = Set(
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "TMPDIR",
+    "HOSTNAME",
+    "JAVA_HOME",
+    "LD_LIBRARY_PATH",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "CONTAINER_HOST"
+  )
+
+  // The script names each variable it forwards, so a name must be one the shell reads as a name.
+  private val ValidName = "[A-Za-z_][A-Za-z0-9_]*".r
 
   /**
     * The administrator's job JSON with this unit's additions. The administrator's environment
     * overrides the unit's, because the manager's addresses are cluster-internal and a Slurm node
     * usually needs others. `identity` says which unit and user this is and always applies.
-    * Without a script of the administrator's, the job runs the unit from `texeraHome`.
+    * Without a script of the administrator's, the job runs the unit in `container`, with every
+    * variable but the node's.
     *
     * The parse failure is deliberately not repeated: its message quotes the source, and the job
     * JSON can hold credentials.
@@ -108,7 +187,7 @@ object SlurmJobRequest {
       cuid: Int,
       unitEnv: Map[String, Any],
       identity: Map[String, Any],
-      texeraHome: String
+      container: => SlurmUnitContainer
   ): JsObject = {
     val template = Try(Json.parse(jobJson)).toOption
       .collect { case obj: JsObject => obj }
@@ -127,27 +206,46 @@ object SlurmJobRequest {
       else job + ("name" -> JsString(s"texera-computing-unit-$cuid"))
     val scripted =
       if (named.keys.contains("script")) named
-      else named + ("script" -> JsString(script(cuid, texeraHome)))
+      else {
+        val forwarded = merged.keySet.diff(NodeEnvironment).toSeq.sorted
+        named + ("script" -> JsString(script(cuid, container, forwarded)))
+      }
     template + ("job" -> (scripted + ("environment" -> Json.toJson(environment))))
   }
 
   /**
-    * Runs the computing-unit master from the computing-unit image's /texera, unpacked at
-    * `texeraHome` on the node.
+    * Runs the unit's image on the node's network, so that the unit's ports are the node's. The
+    * container gets `forwarded` by name alone: the values stay in the job's environment, out of the
+    * script and out of the arguments every user on the node can list.
     *
-    * The master's working directory must be named `amber`, and it writes its logs there. The
-    * installation is shared by every unit and usually read-only, so each unit gets an `amber`
-    * directory of its own, in the job's working directory, linking to the installation's contents.
+    * A docker container outlives a job that ends while it runs, and would hold the ports the node's
+    * next unit needs, so the script removes it on its way out. Slurm sends SIGTERM and only sends
+    * SIGKILL after KillWait, which leaves the trap time to run.
     */
-  def script(cuid: Int, texeraHome: String): String = {
-    val amber = shellQuote(s"${texeraHome.stripSuffix("/")}/amber")
+  def script(cuid: Int, container: SlurmUnitContainer, forwarded: Seq[String]): String = {
+    val runtime = container.runtime.command
+    val limits = container.runtime match {
+      case SlurmUnitContainer.Docker =>
+        """limits=()
+          |cpus=${SLURM_CPUS_ON_NODE:-0}
+          |memory=${SLURM_MEM_PER_NODE:-$(( ${SLURM_MEM_PER_CPU:-0} * cpus ))}
+          |[ "$cpus" -gt 0 ] && limits+=(--cpus "$cpus")
+          |[ "$memory" -gt 0 ] && limits+=(--memory "${memory}m")
+          |""".stripMargin
+      case SlurmUnitContainer.Podman => "limits=()\n"
+    }
+    val environment = forwarded.map(name => s" \\\n  -e $name").mkString
     s"""#!/bin/bash
-       |set -eu
-       |unit="$$PWD/texera-cu-$cuid/amber"
-       |mkdir -p "$$unit/logs"
-       |ln -sfn -t "$$unit" $amber/*
-       |cd "$$unit"
-       |exec bin/computing-unit-master
+       |set -u
+       |name=texera-cu-$cuid
+       |remove() { $runtime rm -f "$$name" >/dev/null 2>&1; }
+       |trap remove EXIT
+       |trap 'exit 143' TERM INT
+       |remove
+       |$limits$runtime run --rm --name "$$name" --network host --pull ${container.pullFlag} \\
+       |  --label org.apache.texera.cuid=$cuid "$${limits[@]}"$environment \\
+       |  ${shellQuote(container.image)} &
+       |wait $$!
        |""".stripMargin
   }
 
@@ -160,7 +258,7 @@ object SlurmJobRequest {
         .getOrElse(throw InvalidSlurmJobJson("job.environment is not a list of strings"))
         .map { entry =>
           entry.split("=", 2) match {
-            case Array(name, assigned) => name -> assigned
+            case Array(name @ ValidName(), assigned) => name -> assigned
             case _ =>
               throw InvalidSlurmJobJson("job.environment has an entry that is not NAME=value")
           }
@@ -170,7 +268,13 @@ object SlurmJobRequest {
 }
 
 object SlurmUnitAddress {
-  def resolve(template: String, node: String): String = template.replace("{node}", node)
+  def usesNodeAddress(template: String): Boolean = template.contains("{address}")
+
+  /** None while the template needs the node's address and it is not known. */
+  def resolve(template: String, node: String, nodeAddress: Option[String]): Option[String] =
+    if (usesNodeAddress(template))
+      nodeAddress.map(address => template.replace("{node}", node).replace("{address}", address))
+    else Some(template.replace("{node}", node))
 }
 
 /**
@@ -180,14 +284,19 @@ object SlurmUnitAddress {
   * Without credentials, authentication is the socket itself: rest_auth/local reads the peer's
   * credentials off it and requires slurmrestd's own uid, so the job runs as that uid. With them,
   * rest_auth/jwt authenticates the headers and the job runs as their user.
+  *
+  * With `nodeAddresses`, a lookup of a job holding a node asks for that node too, for its address.
   */
 class SlurmRestClient(
     send: (String, String, Option[String], Seq[(String, String)]) => UnixSocketHttpResponse,
-    apiVersion: String
+    apiVersion: String,
+    nodeAddresses: Boolean = false
 ) {
   private val logger = LoggerFactory.getLogger(classOf[SlurmRestClient])
 
   private def jobUrl(jobId: Long) = s"/slurm/$apiVersion/job/$jobId"
+
+  private val HostName = "[A-Za-z0-9][A-Za-z0-9._-]*".r
 
   private def exchange(
       method: String,
@@ -249,10 +358,23 @@ class SlurmRestClient(
     }
   }
 
-  /** Never throws: one unit's job being unreadable must not fail a listing of every unit. */
+  /**
+    * Never throws: one unit's job being unreadable must not fail a listing of every unit.
+    *
+    * A node whose address cannot be read makes the whole job unavailable. Found without one, the
+    * job would count as running with nowhere to route to, and its unit would lose the address it
+    * already holds.
+    */
   def lookupJob(jobId: Long, credentials: Option[SlurmCredentials] = None): SlurmJobLookup =
     try {
-      interpretLookup(exchange("GET", jobUrl(jobId), None, credentials))
+      interpretLookup(exchange("GET", jobUrl(jobId), None, credentials)) match {
+        case SlurmJobFound(job) if nodeAddresses && job.isRunning =>
+          lookupNodeAddress(job.node.get, credentials) match {
+            case Right(address) => SlurmJobFound(job.copy(nodeAddress = Some(address)))
+            case Left(detail)   => SlurmJobUnavailable(detail)
+          }
+        case lookup => lookup
+      }
     } catch {
       case e: SlurmRequestFailure => SlurmJobUnavailable(e.getMessage)
       case _: SlurmTokenRejected  => SlurmTokenUnusable
@@ -273,6 +395,22 @@ class SlurmRestClient(
       case Some(_) => SlurmJobUnavailable(s"HTTP ${response.status}")
     }
   }
+
+  private def lookupNodeAddress(
+      node: String,
+      credentials: Option[SlurmCredentials]
+  ): Either[String, String] =
+    if (!HostName.matches(node)) Left("Slurm placed the job on a node with an odd name")
+    else {
+      val response = exchange("GET", s"/slurm/$apiVersion/node/$node", None, credentials)
+      failOnRejectedConnection(response)
+      Try(Json.parse(response.body)).toOption
+        .filter(_ => response.status == 200)
+        .flatMap(json => (json \ "nodes" \ 0 \ "address").asOpt[String])
+        .map(_.trim)
+        .filter(_.nonEmpty)
+        .toRight(s"no address for node $node (HTTP ${response.status})")
+    }
 
   private def parseJob(job: JsObject): Option[SlurmJobSnapshot] = {
     val states = (job \ "job_state") match {
@@ -336,5 +474,6 @@ object SlurmRestClient
         Paths.get(ComputingUnitConfig.slurmSocketPath),
         Duration.ofSeconds(ComputingUnitConfig.slurmRequestTimeoutSeconds.toLong)
       ).send,
-      ComputingUnitConfig.slurmApiVersion
+      ComputingUnitConfig.slurmApiVersion,
+      SlurmUnitAddress.usesNodeAddress(ComputingUnitConfig.slurmUnitAddressTemplate)
     )

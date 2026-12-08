@@ -327,11 +327,16 @@ workflowComputingUnitManager:
     # The body of POST /slurm/<apiVersion>/job/submit, as a string: partition, resources, time
     # limit and anything else the job needs. The manager adds to job.environment what a unit needs,
     # and its entries win over those additions, which is how to give a Slurm node addresses of your
-    # own. Leave out job.script and the manager writes one that starts the unit from texeraHome.
+    # own. Leave out job.script and the manager writes one that runs the unit's image on the node.
     # Rendering the chart fails if this is not valid JSON.
     jobJson: ""
-    # Where the computing-unit image's /texera directory is unpacked on every Slurm node.
-    texeraHome: /opt/texera
+    # What runs the unit's image on a Slurm node: docker or podman, which the job's Slurm user must
+    # be able to use there. See "Running the unit's container" in README.md.
+    containerRuntime: docker
+    # The image a unit runs, and when a node pulls it: Always, IfNotPresent or Never. Empty means
+    # those of Kubernetes units. Every Slurm node must be able to pull the image.
+    image: ""
+    imagePullPolicy: ""
     # The address Slurm nodes reach this cluster's LoadBalancer services at; on k3s, any node's IP
     # address. Slurm nodes cannot use cluster-internal names, so setting this publishes PostgreSQL,
     # Lakekeeper, the object store, LakeFS and the file service as LoadBalancer services, gives
@@ -340,9 +345,11 @@ workflowComputingUnitManager:
     # this file: firewall it to the Slurm nodes and the cluster. Leave it empty when job.environment
     # supplies addresses already.
     clusterAddress: ""
-    # How the gateway reaches a running unit, with {node} replaced by the node Slurm chose. It has
-    # to resolve from the gateway, so qualify a bare Slurm node name if the cluster's DNS needs it.
-    unitAddressTemplate: "{node}:8085"
+    # How the gateway reaches a running unit, on the node Slurm chose: {address} becomes the address
+    # Slurm itself reaches that node at (its NodeAddr, or its name when none is set), {node} its name.
+    # Whatever the template gives has to resolve from the gateway: with {node}, qualify a bare name
+    # if the cluster's DNS needs it.
+    unitAddressTemplate: "{address}:8085"
 
 workflowCompilingService:
   name: workflow-compiling-service

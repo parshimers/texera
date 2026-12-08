@@ -249,10 +249,6 @@ object ComputingUnitHelpers {
     * A job counts as Running once it holds its node. CONFIGURING means the node is still booting,
     * and a job without a batch host has nowhere to route to.
     */
-  private def isSlurmJobRunning(job: SlurmJobSnapshot): Boolean =
-    job.states("RUNNING") && !job.states("COMPLETING") && !job.states("CONFIGURING") &&
-      job.node.isDefined
-
   /** Pure (lookup -> state, reason) mapping, the Slurm counterpart of the pod mapping above. */
   private[util] def slurmStatusAndReason(
       lookup: Option[SlurmJobLookup]
@@ -268,7 +264,7 @@ object ComputingUnitHelpers {
         }
         if (job.states("COMPLETING")) (Terminating, None)
         else if (ended.isDefined) (Failed, ended)
-        else if (isSlurmJobRunning(job)) (Running, None)
+        else if (job.isRunning) (Running, None)
         else if (job.states("SUSPENDED"))
           (Pending, Some("The computing unit's Slurm job is suspended."))
         else
@@ -362,7 +358,10 @@ object ComputingUnitHelpers {
       "JSON must keep computing units on separate nodes."
 
   private def slurmAddress(job: SlurmJobSnapshot, template: String): Option[String] =
-    Option.when(isSlurmJobRunning(job))(job.node).flatten.map(SlurmUnitAddress.resolve(template, _))
+    Option
+      .when(job.isRunning)(job.node)
+      .flatten
+      .flatMap(SlurmUnitAddress.resolve(template, _, job.nodeAddress))
 
   /**
     * As [[slurmStatusAndReason]], but a job only counts as Running once its unit holds the address.
