@@ -61,12 +61,6 @@ final case class InvalidSlurmJobJson(problem: String)
       503
     )
 
-final case class InvalidSlurmUnitContainer(problem: String)
-    extends ComputingUnitManagingServiceException(
-      s"This deployment's Slurm computing-unit container settings are invalid: $problem.",
-      503
-    )
-
 // default exception fallback
 final case class InternalError(
     override val getMessage: String =

@@ -352,16 +352,16 @@ object ComputingUnitHelpers {
     }
   }
 
-  private val SlurmNodeOccupiedReason =
-    "The computing unit's Slurm job was placed on a node already running another computing unit. " +
-      "It waits for that node, and will likely fail: please contact an administrator, whose job " +
-      "JSON must keep computing units on separate nodes."
+  private val SlurmAddressHeldReason =
+    "The computing unit's Slurm job has an address that another computing unit still holds, and " +
+      "waits for it. If this persists, please contact an administrator."
+
+  private val SlurmAddressUnknownReason =
+    "The computing unit's Slurm job is waiting for its container to get an address. If this " +
+      "persists, please contact an administrator: the Slurm partition's prolog provides both."
 
   private def slurmAddress(job: SlurmJobSnapshot, template: String): Option[String] =
-    Option
-      .when(job.isRunning)(job.node)
-      .flatten
-      .flatMap(SlurmUnitAddress.resolve(template, _, job.nodeAddress))
+    Option.when(job.isRunning)(job).flatMap(SlurmUnitAddress.resolve(template, _))
 
   /**
     * As [[slurmStatusAndReason]], but a job only counts as Running once its unit holds the address.
@@ -373,12 +373,14 @@ object ComputingUnitHelpers {
       addressTemplate: String
   ): (ComputingUnitState, Option[String]) =
     slurmStatusAndReason(lookup) match {
-      case (Running, _)
-          if lookup
-            .collect { case SlurmJobFound(job) => job }
-            .flatMap(slurmAddress(_, addressTemplate))
-            .exists(_ != unit.getUri) =>
-        (Pending, Some(SlurmNodeOccupiedReason))
+      case running @ (Running, _) =>
+        lookup
+          .collect { case SlurmJobFound(job) => job }
+          .flatMap(slurmAddress(_, addressTemplate)) match {
+          case None                                    => (Pending, Some(SlurmAddressUnknownReason))
+          case Some(address) if address != unit.getUri => (Pending, Some(SlurmAddressHeldReason))
+          case _                                       => running
+        }
       case status => status
     }
 
@@ -446,8 +448,8 @@ object ComputingUnitHelpers {
     * Applies what Slurm reports to the rows, returning the units still live: a job Slurm no longer
     * knows retires its unit, and a job's address, which cannot be known at submission, follows
     * whether the job is running. The gateway routes on that address alone, so it is withheld while
-    * another live unit holds it: a job briefly alive on a node already hosting a unit must not
-    * send its user to that other user's unit.
+    * another live unit holds it: addresses are reused, and neither unit's user may be sent to the
+    * other's.
     *
     * Rows are updated column by column and only while unterminated, so a poll that read a unit just
     * before its owner terminated it cannot undo the termination.

@@ -32,12 +32,14 @@ import scala.util.Try
 /**
   * What slurmrestd reports about a job, reduced to what decides a unit's status and address.
   * `nodeAddress` is the node's NodeAddr, read only by a client that looks up nodes.
+  * `containerAddress` is the one the prolog gave the unit's container, once it has.
   */
 final case class SlurmJobSnapshot(
     states: Set[String],
     node: Option[String],
     reason: Option[String],
-    nodeAddress: Option[String] = None
+    nodeAddress: Option[String] = None,
+    containerAddress: Option[String] = None
 ) {
 
   /** On its node, and neither still preparing it nor already ending. */
@@ -101,52 +103,6 @@ object SlurmCredentialStore {
   def remove(cuid: Integer): Unit = byCuid.remove(cuid)
 }
 
-/**
-  * How a job runs its unit when the job JSON has no script: the unit's image, through a container
-  * runtime on the node. Only `parse` can make one, because each value ends up in the script.
-  */
-final class SlurmUnitContainer private (
-    val runtime: SlurmUnitContainer.Runtime,
-    val image: String,
-    val pullFlag: String
-) {
-  override def toString: String = s"SlurmUnitContainer(${runtime.command}, $image, $pullFlag)"
-}
-
-object SlurmUnitContainer {
-  sealed abstract class Runtime(val command: String)
-
-  /**
-    * dockerd owns the container rather than the job, so Slurm's cgroup neither limits nor kills
-    * it: the script gives it the job's allocation, and removes it when the job ends.
-    */
-  case object Docker extends Runtime("docker")
-
-  /** Rootless podman keeps the container in the job's cgroup, which already limits it. */
-  case object Podman extends Runtime("podman")
-
-  private val Runtimes = Seq(Docker, Podman)
-
-  // Kubernetes' names for the same choices, so that a deployment gives both kinds of unit one.
-  private val PullFlags = Map("Always" -> "always", "IfNotPresent" -> "missing", "Never" -> "never")
-
-  def parse(runtime: String, image: String, pullPolicy: String): SlurmUnitContainer = {
-    val chosen = Runtimes.find(_.command == runtime.trim).getOrElse {
-      throw InvalidSlurmUnitContainer(
-        s"the container runtime must be one of ${Runtimes.map(_.command).mkString(", ")}"
-      )
-    }
-    if (image.trim.isEmpty) throw InvalidSlurmUnitContainer("no image is set")
-    val pullFlag = PullFlags.getOrElse(
-      pullPolicy.trim,
-      throw InvalidSlurmUnitContainer(
-        s"the image pull policy must be one of ${PullFlags.keys.mkString(", ")}"
-      )
-    )
-    new SlurmUnitContainer(chosen, image.trim, pullFlag)
-  }
-}
-
 object SlurmJobRequest {
 
   /**
@@ -163,10 +119,7 @@ object SlurmJobRequest {
     "TMPDIR",
     "HOSTNAME",
     "JAVA_HOME",
-    "LD_LIBRARY_PATH",
-    "XDG_RUNTIME_DIR",
-    "DOCKER_HOST",
-    "CONTAINER_HOST"
+    "LD_LIBRARY_PATH"
   )
 
   // The script names each variable it forwards, so a name must be one the shell reads as a name.
@@ -176,8 +129,11 @@ object SlurmJobRequest {
     * The administrator's job JSON with this unit's additions. The administrator's environment
     * overrides the unit's, because the manager's addresses are cluster-internal and a Slurm node
     * usually needs others. `identity` says which unit and user this is and always applies.
-    * Without a script of the administrator's, the job runs the unit in `container`, with every
-    * variable but the node's.
+    * Without a script of the administrator's, the job hands the container its node's prolog
+    * started every variable but the node's.
+    *
+    * Jobs are not requeued unless the administrator says so: a unit's state does not survive it, and
+    * until the next prolog runs, the job would still report the address of the container it lost.
     *
     * The parse failure is deliberately not repeated: its message quotes the source, and the job
     * JSON can hold credentials.
@@ -186,8 +142,7 @@ object SlurmJobRequest {
       jobJson: String,
       cuid: Int,
       unitEnv: Map[String, Any],
-      identity: Map[String, Any],
-      container: => SlurmUnitContainer
+      identity: Map[String, Any]
   ): JsObject = {
     val template = Try(Json.parse(jobJson)).toOption
       .collect { case obj: JsObject => obj }
@@ -201,55 +156,56 @@ object SlurmJobRequest {
         identity.map { case (name, value) => name -> value.toString }
     val environment = merged.toSeq.map { case (name, value) => s"$name=$value" }
 
-    val named =
-      if (job.keys.contains("name")) job
-      else job + ("name" -> JsString(s"texera-computing-unit-$cuid"))
-    val scripted =
-      if (named.keys.contains("script")) named
-      else {
-        val forwarded = merged.keySet.diff(NodeEnvironment).toSeq.sorted
-        named + ("script" -> JsString(script(cuid, container, forwarded)))
-      }
-    template + ("job" -> (scripted + ("environment" -> Json.toJson(environment))))
+    val defaults = Json.obj(
+      "name" -> s"texera-computing-unit-$cuid",
+      "requeue" -> false,
+      "script" -> script(merged.keySet.diff(NodeEnvironment).toSeq.sorted)
+    )
+    template + ("job" -> (defaults ++ job + ("environment" -> Json.toJson(environment))))
   }
 
   /**
-    * Runs the unit's image on the node's network, so that the unit's ports are the node's. The
-    * container gets `forwarded` by name alone: the values stay in the job's environment, out of the
-    * script and out of the arguments every user on the node can list.
+    * Hands the unit's environment to the container that the node's prolog started for this job, then
+    * relays its output until it ends. The job's user cannot use the container runtime, and a prolog
+    * cannot see the job's environment, so they meet in a directory the prolog made for the job: see
+    * "What the prolog must provide" in bin/k8s/README.md. `forwarded` goes by name, which keeps the
+    * values out of the script, and through a pipe, which keeps them off the node's disk.
     *
-    * A docker container outlives a job that ends while it runs, and would hold the ports the node's
-    * next unit needs, so the script removes it on its way out. Slurm sends SIGTERM and only sends
-    * SIGKILL after KillWait, which leaves the trap time to run.
+    * The container has the pipes open before the prolog lets the job start, so an `output` that
+    * nothing writes to means that the container is gone.
+    *
+    * Nothing here stops the container. The epilog does, however the job ends.
     */
-  def script(cuid: Int, container: SlurmUnitContainer, forwarded: Seq[String]): String = {
-    val runtime = container.runtime.command
-    val limits = container.runtime match {
-      case SlurmUnitContainer.Docker =>
-        """limits=()
-          |cpus=${SLURM_CPUS_ON_NODE:-0}
-          |memory=${SLURM_MEM_PER_NODE:-$(( ${SLURM_MEM_PER_CPU:-0} * cpus ))}
-          |[ "$cpus" -gt 0 ] && limits+=(--cpus "$cpus")
-          |[ "$memory" -gt 0 ] && limits+=(--memory "${memory}m")
-          |""".stripMargin
-      case SlurmUnitContainer.Podman => "limits=()\n"
-    }
-    val environment = forwarded.map(name => s" \\\n  -e $name").mkString
+  def script(forwarded: Seq[String], unitsDirectory: String = "/run/texera-cu"): String =
     s"""#!/bin/bash
        |set -u
-       |name=texera-cu-$cuid
-       |remove() { $runtime rm -f "$$name" >/dev/null 2>&1; }
-       |trap remove EXIT
-       |trap 'exit 143' TERM INT
-       |remove
-       |$limits$runtime run --rm --name "$$name" --network host --pull ${container.pullFlag} \\
-       |  --label org.apache.texera.cuid=$cuid "$${limits[@]}"$environment \\
-       |  ${shellQuote(container.image)} &
-       |wait $$!
+       |if ! cd "$unitsDirectory/$$SLURM_JOB_ID"; then
+       |  echo "This node started no container for the job: is Texera's prolog set up for its partition?" >&2
+       |  exit 1
+       |fi
+       |if [ ! -p output ]; then
+       |  cat error >&2
+       |  exit 1
+       |fi
+       |# Opening a pipe waits for its other end, forever if the container is gone, unless this script
+       |# briefly is that end.
+       |exec 3<>output 4<output 3>&-
+       |exec 3<>environment 5>environment 3>&-
+       |exec 6<>status
+       |# A container that dies while this writes to it must not take the script with it, unexplained.
+       |trap '' PIPE
+       |for texera_name in ${forwarded.mkString(" ")}; do
+       |  printf '%s=%s\\0' "$$texera_name" "$${!texera_name}" || break
+       |done >&5 2>/dev/null
+       |printf '\\0' >&5 2>/dev/null
+       |exec 5>&-
+       |cat <&4
+       |if ! read -r -t 1 code <&6 || ! [[ $$code =~ ^[0-9]+$$ ]]; then
+       |  echo "The computing unit's container was killed." >&2
+       |  code=1
+       |fi
+       |exit "$$code"
        |""".stripMargin
-  }
-
-  private def shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
   private def administratorEnvironment(job: JsObject): Map[String, String] =
     (job \ "environment").toOption.fold(Map.empty[String, String]) { value =>
@@ -268,13 +224,27 @@ object SlurmJobRequest {
 }
 
 object SlurmUnitAddress {
+  // Only root and Slurm's operators can set an AdminComment, so a job's user cannot use it to point
+  // the gateway, and the identity headers it adds, somewhere else.
+  private val Published = "texera-cu-address=((?:[0-9]{1,3}\\.){3}[0-9]{1,3})".r
+
+  /** The address in a job's AdminComment, where the prolog publishes it. */
+  def published(adminComment: String): Option[String] =
+    Option(adminComment.trim).collect { case Published(address) => address }
+
   def usesNodeAddress(template: String): Boolean = template.contains("{address}")
 
-  /** None while the template needs the node's address and it is not known. */
-  def resolve(template: String, node: String, nodeAddress: Option[String]): Option[String] =
-    if (usesNodeAddress(template))
-      nodeAddress.map(address => template.replace("{node}", node).replace("{address}", address))
-    else Some(template.replace("{node}", node))
+  /** None while the job has no node, or the template needs an address that is not known yet. */
+  def resolve(template: String, job: SlurmJobSnapshot): Option[String] =
+    Seq(
+      "{node}" -> job.node,
+      "{address}" -> job.nodeAddress,
+      "{container}" -> job.containerAddress
+    ).foldLeft(job.node.map(_ => template)) {
+      case (resolved, (placeholder, value)) if template.contains(placeholder) =>
+        resolved.flatMap(text => value.map(text.replace(placeholder, _)))
+      case (resolved, _) => resolved
+    }
 }
 
 /**
@@ -422,7 +392,8 @@ class SlurmRestClient(
       SlurmJobSnapshot(
         states,
         (job \ "batch_host").asOpt[String].filter(_.nonEmpty),
-        (job \ "state_reason").asOpt[String].filter(reason => reason.nonEmpty && reason != "None")
+        (job \ "state_reason").asOpt[String].filter(reason => reason.nonEmpty && reason != "None"),
+        containerAddress = (job \ "admin_comment").asOpt[String].flatMap(SlurmUnitAddress.published)
       )
     )
   }

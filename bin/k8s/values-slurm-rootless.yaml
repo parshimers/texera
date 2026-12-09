@@ -17,19 +17,18 @@
 
 
 # ---------------------------------------------------------------------------
-# Example overlay for Texera on rootless k3d (or k3s) on a Slurm head node, with
-# computing units as Slurm jobs on compute nodes that reach the head node over a
-# private network. Replace 192.0.2.10 with the head node's address on that network,
-# and the partition with yours:
+# Example overlay for Texera on rootless k3d on a front-end node, with computing units
+# as Slurm jobs whose containers share a private VLAN with the front-end. Replace
+# 192.0.2.10 with the front-end's address on that VLAN:
 #
-#   sed 's/192.0.2.10/<head node address>/' bin/k8s/values-slurm-rootless.yaml > slurm.yaml
+#   sed 's/192.0.2.10/<front-end address>/' bin/k8s/values-slurm-rootless.yaml > slurm.yaml
 #   bin/k8s/install.sh -f slurm.yaml
 #
-# Before installing: the k3d cluster created with the ports and volume in README.md;
-# slurmrestd on the head node, running as uid 101000 on a socket in /srv/slurmrestd;
-# that uid able to run docker on the compute nodes; and the compute node names
-# resolvable from the cluster. See "Allocating computing units with Slurm" in
-# README.md, including what publishing these services exposes.
+# Before installing: the VLAN, its firewall, and the k3d cluster with the ports and
+# volume in README.md; slurmrestd on the front-end, running as uid 101000 on a socket
+# in /srv/slurmrestd; and a Slurm partition, here "texera", whose prolog starts units
+# as "What the prolog must provide" in README.md describes. See all of "Allocating
+# computing units with Slurm" there, including its Isolation section.
 # ---------------------------------------------------------------------------
 
 # k3s ships its own.
@@ -42,8 +41,7 @@ workflowComputingUnitManager:
     clusterAddress: 192.0.2.10
     jobJson: |
       {"job": {
-        "partition": "compute",
-        "shared": ["none"],
+        "partition": "texera",
         "cpus_per_task": 2,
         "memory_per_node": {"set": true, "number": 4000},
         "time_limit": {"set": true, "number": 240},

@@ -31,18 +31,7 @@ object ComputingUnitConfig {
   val slurmSocketPath: String = conf.getString("computing-unit.slurm.socket-path")
   val slurmApiVersion: String = conf.getString("computing-unit.slurm.api-version")
   val slurmJobJson: String = conf.getString("computing-unit.slurm.job-json")
-  val slurmContainerRuntime: String = conf.getString("computing-unit.slurm.container-runtime")
-  val slurmImage: String =
-    orKubernetes("computing-unit.slurm.image", KubernetesConfig.computeUnitImageName)
-  val slurmImagePullPolicy: String =
-    orKubernetes(
-      "computing-unit.slurm.image-pull-policy",
-      KubernetesConfig.computingUnitImagePullPolicy
-    )
   val slurmUnitAddressTemplate: String =
     conf.getString("computing-unit.slurm.unit-address-template")
   val slurmRequestTimeoutSeconds: Int = conf.getInt("computing-unit.slurm.request-timeout-seconds")
-
-  private def orKubernetes(path: String, kubernetes: => String): String =
-    Option(conf.getString(path)).map(_.trim).filter(_.nonEmpty).getOrElse(kubernetes)
 }

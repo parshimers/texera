@@ -297,9 +297,10 @@ workflowComputingUnitManager:
     type: ClusterIP
     port: 8888
   # Offer "Slurm" as a computing-unit type: each unit becomes a Slurm job, submitted through
-  # slurmrestd's unix socket, which is mapped in from the host running slurmrestd. See "Allocating
-  # computing units with Slurm" in README.md, which covers what a Slurm node must be able to reach
-  # and the isolation a unit gives up compared to a pod.
+  # slurmrestd's unix socket, which is mapped in from the host running slurmrestd. The Slurm
+  # partition's prolog starts the unit's container, so the image it runs is set on the Slurm nodes,
+  # not here. "Allocating computing units with Slurm" in README.md covers what that prolog must
+  # provide, the network, and the isolation a unit gives up compared to a pod.
   slurm:
     enabled: false
     # The directory on the host holding the socket, mapped in read-only. The directory rather than
@@ -327,29 +328,21 @@ workflowComputingUnitManager:
     # The body of POST /slurm/<apiVersion>/job/submit, as a string: partition, resources, time
     # limit and anything else the job needs. The manager adds to job.environment what a unit needs,
     # and its entries win over those additions, which is how to give a Slurm node addresses of your
-    # own. Leave out job.script and the manager writes one that runs the unit's image on the node.
-    # Rendering the chart fails if this is not valid JSON.
+    # own. The partition must be the one whose prolog starts units. Leave out job.script and the
+    # manager writes one that hands these variables to the unit's container. Rendering the chart
+    # fails if this is not valid JSON.
     jobJson: ""
-    # What runs the unit's image on a Slurm node: docker or podman, which the job's Slurm user must
-    # be able to use there. See "Running the unit's container" in README.md.
-    containerRuntime: docker
-    # The image a unit runs, and when a node pulls it: Always, IfNotPresent or Never. Empty means
-    # those of Kubernetes units. Every Slurm node must be able to pull the image.
-    image: ""
-    imagePullPolicy: ""
-    # The address Slurm nodes reach this cluster's LoadBalancer services at; on k3s, any node's IP
-    # address. Slurm nodes cannot use cluster-internal names, so setting this publishes PostgreSQL,
-    # Lakekeeper, the object store, LakeFS and the file service as LoadBalancer services, gives
-    # units those addresses, and moves the deployment's object-store endpoint to it. Anything that
-    # can reach the address can reach them, with credentials that default to values published in
-    # this file: firewall it to the Slurm nodes and the cluster. Leave it empty when job.environment
-    # supplies addresses already.
+    # The address units reach this cluster's LoadBalancer services at: on k3d, the front-end's
+    # address on the units' private network. Units cannot use cluster-internal names, so setting this
+    # publishes PostgreSQL, Lakekeeper, the object store, LakeFS and the file service as LoadBalancer
+    # services, gives units those addresses, and moves the deployment's object-store endpoint to it.
+    # Anything that can reach the address can reach them, with credentials that default to values
+    # published in this file: firewall it to the units and the cluster. Leave it empty when
+    # job.environment supplies addresses already.
     clusterAddress: ""
-    # How the gateway reaches a running unit, on the node Slurm chose: {address} becomes the address
-    # Slurm itself reaches that node at (its NodeAddr, or its name when none is set), {node} its name.
-    # Whatever the template gives has to resolve from the gateway: with {node}, qualify a bare name
-    # if the cluster's DNS needs it.
-    unitAddressTemplate: "{address}:8085"
+    # How the gateway reaches a running unit: {container} becomes the address the prolog gave the
+    # unit's container, {address} the one Slurm reaches its node at (NodeAddr), {node} the node's name.
+    unitAddressTemplate: "{container}:8085"
 
 workflowCompilingService:
   name: workflow-compiling-service

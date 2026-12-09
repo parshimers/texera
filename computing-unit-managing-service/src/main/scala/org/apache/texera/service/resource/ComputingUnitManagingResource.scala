@@ -70,8 +70,7 @@ import org.apache.texera.service.util.{
   SlurmCredentialStore,
   SlurmCredentials,
   SlurmJobRequest,
-  SlurmRestClient,
-  SlurmUnitContainer
+  SlurmRestClient
 }
 import org.jooq.{Condition, DSLContext, EnumType}
 import org.jooq.impl.DSL.{boolOr, exists, max, selectOne}
@@ -522,15 +521,10 @@ class ComputingUnitManagingResource(
     notifyOwnerOfAdminTermination: (WorkflowComputingUnit, User) => Unit =
       ComputingUnitEmailNotifier.notifyOwnerOfAdminTermination,
     // Parameters rather than direct reads because the config is fixed at load time, so the spec
-    // could otherwise never reach the Slurm path. The client, the container and the environment
-    // are by-name: each fails on a deployment set up wrongly for Slurm, which only matters here.
+    // could otherwise never reach the Slurm path. The client and the environment are by-name:
+    // each fails on a deployment set up wrongly for Slurm, which only matters here.
     slurmEnabled: Boolean = ComputingUnitConfig.slurmComputingUnitEnabled,
     slurmJobJson: String = ComputingUnitConfig.slurmJobJson,
-    slurmContainer: => SlurmUnitContainer = SlurmUnitContainer.parse(
-      ComputingUnitConfig.slurmContainerRuntime,
-      ComputingUnitConfig.slurmImage,
-      ComputingUnitConfig.slurmImagePullPolicy
-    ),
     slurm: => SlurmRestClient = SlurmRestClient,
     slurmUnitEnv: => Map[String, Any] = computingUnitEnvironmentVariables
 ) {
@@ -853,8 +847,7 @@ class ComputingUnitManagingResource(
             Map(
               EnvironmentalVariable.ENV_CU_ID -> cuid,
               EnvironmentalVariable.ENV_USER_JWT_TOKEN -> userToken
-            ),
-            slurmContainer
+            )
           ),
           slurmCredentials
         )

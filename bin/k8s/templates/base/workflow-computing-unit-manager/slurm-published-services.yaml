@@ -46,7 +46,7 @@ spec:
   "targetPort" "tcp-postgresql"
 ) }}
 ---
-{{- include "texera.slurm.publishedService" (dict
+{{ include "texera.slurm.publishedService" (dict
   "name" (printf "%s-slurm-lakekeeper" $release)
   "namespace" $namespace
   "selector" (dict "app.kubernetes.io/name" "lakekeeper" "app.kubernetes.io/instance" $release "app.kubernetes.io/component" "catalog")
@@ -54,7 +54,7 @@ spec:
   "targetPort" "http"
 ) }}
 ---
-{{- include "texera.slurm.publishedService" (dict
+{{ include "texera.slurm.publishedService" (dict
   "name" (printf "%s-slurm-lakefs" $release)
   "namespace" $namespace
   "selector" (dict "app" "lakefs" "app.kubernetes.io/name" "lakefs" "app.kubernetes.io/instance" $release)
@@ -62,7 +62,7 @@ spec:
   "targetPort" "http"
 ) }}
 ---
-{{- include "texera.slurm.publishedService" (dict
+{{ include "texera.slurm.publishedService" (dict
   "name" (printf "%s-slurm-file-service" $release)
   "namespace" $namespace
   "selector" (dict "app" (printf "%s-%s" $release .Values.fileService.name))
@@ -71,7 +71,7 @@ spec:
 ) }}
 {{- if and .Values.rustfs.enabled (not .Values.storage.s3.endpoint) }}
 ---
-{{- include "texera.slurm.publishedService" (dict
+{{ include "texera.slurm.publishedService" (dict
   "name" (printf "%s-slurm-object-store" $release)
   "namespace" $namespace
   "selector" (dict "app.kubernetes.io/name" "rustfs" "app.kubernetes.io/instance" $release)

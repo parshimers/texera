@@ -26,8 +26,6 @@ import play.api.libs.json.{JsObject, JsString, Json}
 import java.io.IOException
 import java.nio.file.{Files, Path}
 import java.util.concurrent.TimeUnit
-import scala.concurrent.duration.DurationInt
-import scala.jdk.CollectionConverters.CollectionHasAsScala
 
 class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
 
@@ -50,56 +48,51 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
 
   private def ok(body: String) = UnixSocketHttpResponse(200, body)
 
-  private val container =
-    SlurmUnitContainer.parse("docker", "registry.example/cu:1", "IfNotPresent")
+  /** A job's directory as the prolog leaves it, with a stand-in for the container behind its pipes. */
+  private class FakeUnit {
+    private val units: Path = Files.createTempDirectory("slurm-unit-spec")
+    val dir: Path = Files.createDirectory(units.resolve("7"))
 
-  /**
-    * Runs a generated script against a stand-in for the runtime on PATH, which logs each call. Its
-    * `run` lives for FAKE_RUN_SECONDS, or until an `rm` removes it as the runtime would, and then
-    * exits with FAKE_EXIT. It also records the SECRET it saw, which the container would receive.
-    */
-  private class FakeRuntime(runtime: String) {
-    val dir: Path = Files.createTempDirectory("slurm-runtime-spec")
-    Files.writeString(
-      dir.resolve(runtime),
-      """#!/bin/bash
-        |d=$(dirname "$0")
-        |printf '%s\n' "$*" >> "$d/calls"
-        |case "$1" in
-        |  run)
-        |    printf '%s' "${SECRET-unset}" > "$d/secret"
-        |    sleep "${FAKE_RUN_SECONDS:-0}" & echo $! > "$d/pid"
-        |    wait
-        |    exit "${FAKE_EXIT:-0}" ;;
-        |  rm)
-        |    [ -f "$d/pid" ] && kill "$(cat "$d/pid")" 2>/dev/null
-        |    exit 0 ;;
-        |esac
-        |""".stripMargin
-    )
-    dir.resolve(runtime).toFile.setExecutable(true)
+    def makePipes(): Unit =
+      exitOf(
+        new ProcessBuilder("mkfifo", s"$dir/environment", s"$dir/output", s"$dir/status").start()
+      ) shouldBe 0
 
-    def start(script: String, env: (String, String)*): java.lang.Process = {
+    /** Saves the environment it is given, writes a line, and reports `status`, if any. */
+    def startContainer(status: Option[Int]): java.lang.Process = {
+      val container = new ProcessBuilder(
+        "bash",
+        "-c",
+        s"""cd '$dir'; exec 5<>environment 1<>output 6<>status; touch ready
+           |while IFS= read -r -d '' record <&5 && [ -n "$$record" ]; do
+           |  printf '%s\\0' "$$record" >> received
+           |done
+           |echo from the unit${status.fold("")(code => s"; echo $code >&6")}""".stripMargin
+      ).start()
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+      while (!Files.exists(dir.resolve("ready")) && System.nanoTime() < deadline) Thread.sleep(20)
+      Files.exists(dir.resolve("ready")) shouldBe true
+      container
+    }
+
+    def startJob(
+        forwarded: Seq[String],
+        env: Seq[(String, String)] = Seq("A" -> "1"),
+        jobId: String = "7"
+    ): java.lang.Process = {
+      val script = SlurmJobRequest.script(forwarded, units.toString)
       val builder = new ProcessBuilder("bash", "-c", script)
         .redirectErrorStream(true)
-        .redirectOutput(dir.resolve("out").toFile)
+        .redirectOutput(units.resolve("log").toFile)
       builder.environment().clear()
-      builder.environment().put("PATH", s"$dir:/usr/bin:/bin")
-      env.foreach { case (name, value) => builder.environment().put(name, value) }
+      (env ++ Seq("PATH" -> "/usr/bin:/bin", "SLURM_JOB_ID" -> jobId)).foreach {
+        case (name, value) => builder.environment().put(name, value)
+      }
       builder.start()
     }
 
-    def calls: Seq[String] =
-      if (Files.exists(dir.resolve("calls"))) Files.readAllLines(dir.resolve("calls")).asScala.toSeq
-      else Seq.empty
-
-    def secretSeen: String = Files.readString(dir.resolve("secret"))
-
-    def awaitRunning(): Unit = {
-      val deadline = System.nanoTime() + 10.seconds.toNanos
-      while (!Files.exists(dir.resolve("pid")) && System.nanoTime() < deadline) Thread.sleep(50)
-      Files.exists(dir.resolve("pid")) shouldBe true
-    }
+    def log: String = Files.readString(units.resolve("log"))
+    def received: Seq[String] = Files.readString(dir.resolve("received")).split('\u0000').toSeq
   }
 
   private def exitOf(process: java.lang.Process): Int = {
@@ -282,7 +275,7 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
         |"script":"#!/bin/bash\nrun"},"extra":1}""".stripMargin
 
     val built =
-      SlurmJobRequest.build(template, 9, Map("A" -> "1", "B" -> 2), Map("ID" -> "9"), container)
+      SlurmJobRequest.build(template, 9, Map("A" -> "1", "B" -> 2), Map("ID" -> "9"))
 
     (built \ "extra").as[Int] shouldBe 1
     val job = (built \ "job").as[JsObject]
@@ -303,8 +296,7 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"environment":["STORAGE_JDBC_URL=jdbc:postgresql://db.hpc:5432/x"]}}""",
       9,
       Map("STORAGE_JDBC_URL" -> "jdbc:postgresql://texera-postgresql:5432/x"),
-      Map.empty,
-      container
+      Map.empty
     )
     (built \ "job" \ "environment").as[Seq[String]] shouldBe Seq(
       "STORAGE_JDBC_URL=jdbc:postgresql://db.hpc:5432/x"
@@ -318,8 +310,7 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"environment":["STORAGE_S3_ENDPOINT=http://published","STORAGE_S3_ENDPOINT=http://own"]}}""",
       9,
       Map.empty,
-      Map.empty,
-      container
+      Map.empty
     )
     (built \ "job" \ "environment").as[Seq[String]] shouldBe Seq(
       "STORAGE_S3_ENDPOINT=http://own"
@@ -331,8 +322,7 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"environment":["USER_JWT_TOKEN=shared"]}}""",
       9,
       Map.empty,
-      Map("USER_JWT_TOKEN" -> "owner"),
-      container
+      Map("USER_JWT_TOKEN" -> "owner")
     )
     (built \ "job" \ "environment").as[Seq[String]] shouldBe Seq("USER_JWT_TOKEN=owner")
   }
@@ -342,40 +332,40 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
       """{"job":{"environment":["OPTS=-Da=b -Dc=d"]}}""",
       9,
       Map.empty,
-      Map.empty,
-      container
+      Map.empty
     )
     (built \ "job" \ "environment").as[Seq[String]] shouldBe Seq("OPTS=-Da=b -Dc=d")
   }
 
   it should "name the job after the unit, unless the administrator named it" in {
     val named =
-      SlurmJobRequest.build("""{"job":{"name":"mine"}}""", 9, Map.empty, Map.empty, container)
+      SlurmJobRequest.build("""{"job":{"name":"mine"}}""", 9, Map.empty, Map.empty)
     (named \ "job" \ "name").get shouldBe JsString("mine")
-    val unnamed = SlurmJobRequest.build("""{"job":{}}""", 9, Map.empty, Map.empty, container)
+    val unnamed = SlurmJobRequest.build("""{"job":{}}""", 9, Map.empty, Map.empty)
     (unnamed \ "job" \ "name").get shouldBe JsString("texera-computing-unit-9")
   }
 
-  it should "run the unit's container with all but the node's variables, unless the administrator wrote a script" in {
-    val own = SlurmJobRequest.build(
-      """{"job":{"script":"mine"}}""",
-      9,
-      Map.empty,
-      Map.empty,
-      throw new AssertionError("an administrator's script needs no container")
-    )
+  it should "hand over all but the node's variables, unless the administrator wrote a script" in {
+    val own = SlurmJobRequest.build("""{"job":{"script":"mine"}}""", 9, Map.empty, Map.empty)
     (own \ "job" \ "script").get shouldBe JsString("mine")
 
     val generated = SlurmJobRequest.build(
       """{"job":{"environment":["PATH=/usr/bin","JAVA_HOME=/opt/jdk","JAVA_OPTS=-Xmx1g"]}}""",
       9,
       Map("STORAGE_JDBC_URL" -> "jdbc:x"),
-      Map("TEXERA_CU_ID" -> 9),
-      container
+      Map("TEXERA_CU_ID" -> 9)
     )
     (generated \ "job" \ "script").get shouldBe JsString(
-      SlurmJobRequest.script(9, container, Seq("JAVA_OPTS", "STORAGE_JDBC_URL", "TEXERA_CU_ID"))
+      SlurmJobRequest.script(Seq("JAVA_OPTS", "STORAGE_JDBC_URL", "TEXERA_CU_ID"))
     )
+  }
+
+  // Requeued, a job reports its lost container's address until its next prolog runs.
+  it should "not let Slurm requeue the job, unless the administrator did" in {
+    val default = SlurmJobRequest.build("""{"job":{}}""", 9, Map.empty, Map.empty)
+    (default \ "job" \ "requeue").as[Boolean] shouldBe false
+    val chosen = SlurmJobRequest.build("""{"job":{"requeue":true}}""", 9, Map.empty, Map.empty)
+    (chosen \ "job" \ "requeue").as[Boolean] shouldBe true
   }
 
   it should "reject JSON an administrator could only have meant differently" in {
@@ -398,102 +388,100 @@ class SlurmRestClientSpec extends AnyFlatSpec with Matchers {
           template,
           9,
           Map.empty,
-          Map.empty,
-          container
+          Map.empty
         )
       }
     }
   }
 
-  "SlurmJobRequest.script" should "run the image on the node's network, in the job's allocation" in {
-    val docker = new FakeRuntime("docker")
-    val script = SlurmJobRequest.script(9, container, Seq("A", "SECRET"))
-    val run = docker.start(
-      script,
-      "SLURM_CPUS_ON_NODE" -> "4",
-      "SLURM_MEM_PER_NODE" -> "3000",
-      "SECRET" -> "s3cr3t",
-      "FAKE_EXIT" -> "3"
+  "SlurmJobRequest.script" should "hand over the named variables whole, and relay output and status" in {
+    val unit = new FakeUnit
+    unit.makePipes()
+    unit.startContainer(status = Some(3))
+    val awkward = "two\nlines 'and' \"quotes\" $(exit 9) %s \\0"
+    val job = unit.startJob(
+      Seq("A", "SECRET"),
+      Seq("A" -> "1", "SECRET" -> awkward, "OTHER" -> "x")
     )
 
-    exitOf(run) shouldBe 3
-    docker.calls shouldBe Seq(
-      "rm -f texera-cu-9",
-      "run --rm --name texera-cu-9 --network host --pull missing --label org.apache.texera.cuid=9 " +
-        "--cpus 4 --memory 3000m -e A -e SECRET registry.example/cu:1",
-      "rm -f texera-cu-9"
-    )
-    docker.secretSeen shouldBe "s3cr3t"
+    exitOf(job) shouldBe 3
+    unit.log shouldBe "from the unit\n"
+    unit.received shouldBe Seq("A=1", s"SECRET=$awkward")
   }
 
-  it should "derive the memory from a per-CPU request, and leave out limits Slurm did not set" in {
-    val script = SlurmJobRequest.script(9, container, Seq.empty)
-    val perCpu = new FakeRuntime("docker")
-    exitOf(perCpu.start(script, "SLURM_CPUS_ON_NODE" -> "2", "SLURM_MEM_PER_CPU" -> "500"))
-    perCpu.calls(1) should include("--cpus 2 --memory 1000m registry")
-    val unset = new FakeRuntime("docker")
-    exitOf(unset.start(script))
-    unset.calls(1) should endWith("--label org.apache.texera.cuid=9 registry.example/cu:1")
+  // A container killed outright writes no status.
+  it should "fail when the container ends without a status" in {
+    val unit = new FakeUnit
+    unit.makePipes()
+    unit.startContainer(status = None)
+    exitOf(unit.startJob(Seq("A"))) shouldBe 1
+    unit.log should include("killed")
   }
 
-  // dockerd keeps a container whose client was killed, with the ports the node's next unit needs.
-  it should "remove the container when Slurm stops the job" in {
-    val docker = new FakeRuntime("docker")
-    val run = docker.start(
-      SlurmJobRequest.script(9, container, Seq.empty),
-      "SLURM_CPUS_ON_NODE" -> "4",
-      "FAKE_RUN_SECONDS" -> "60"
-    )
-    docker.awaitRunning()
-
-    run.destroy()
-
-    exitOf(run) shouldBe 143
-    docker.calls.last shouldBe "rm -f texera-cu-9"
+  // Opening a pipe with nobody at its other end blocks, which would leave the job holding its node
+  // until its time limit.
+  it should "fail rather than wait for a container that is already gone" in {
+    val unit = new FakeUnit
+    unit.makePipes()
+    exitOf(unit.startJob(Seq("A"))) shouldBe 1
+    unit.log should include("killed")
   }
 
-  it should "leave the limits to the job's cgroup under podman, and pass the image as one word" in {
-    val podman = new FakeRuntime("podman")
-    val odd = SlurmUnitContainer.parse("podman", "reg/cu:1 $(touch pwned)'", "Always")
-    exitOf(podman.start(SlurmJobRequest.script(9, odd, Seq("A")), "SLURM_CPUS_ON_NODE" -> "4"))
-    podman.calls(1) shouldBe
-      "run --rm --name texera-cu-9 --network host --pull always --label org.apache.texera.cuid=9 " +
-        "-e A reg/cu:1 $(touch pwned)'"
-    Files.exists(podman.dir.resolve("pwned")) shouldBe false
+  it should "fail with the prolog's reason when there is no container" in {
+    val unit = new FakeUnit
+    Files.writeString(unit.dir.resolve("error"), "no image on this node\n")
+    exitOf(unit.startJob(Seq("A"))) shouldBe 1
+    unit.log shouldBe "no image on this node\n"
   }
 
-  "SlurmUnitContainer.parse" should "take Kubernetes' pull policies" in {
-    Seq("Always" -> "always", "IfNotPresent" -> "missing", "Never" -> "never").foreach {
-      case (policy, flag) =>
-        SlurmUnitContainer.parse(" docker ", " img ", policy).pullFlag shouldBe flag
-    }
+  it should "name the prolog when the node has none" in {
+    val unit = new FakeUnit
+    exitOf(unit.startJob(Seq("A"), jobId = "8")) shouldBe 1
+    unit.log should include("prolog")
   }
 
-  it should "refuse a runtime, image or pull policy it cannot use" in {
-    an[InvalidSlurmUnitContainer] should be thrownBy SlurmUnitContainer.parse(
-      "lxc",
-      "img",
-      "Always"
-    )
-    an[InvalidSlurmUnitContainer] should be thrownBy SlurmUnitContainer.parse(
-      "docker",
-      " ",
-      "Always"
-    )
-    an[InvalidSlurmUnitContainer] should be thrownBy
-      SlurmUnitContainer.parse("docker", "img", "always")
-  }
+  private def running(nodeAddress: Option[String] = None, containerAddress: Option[String] = None) =
+    SlurmJobSnapshot(Set("RUNNING"), Some("n2"), None, nodeAddress, containerAddress)
 
   "SlurmUnitAddress.resolve" should "substitute the node into the template" in {
-    SlurmUnitAddress.resolve("{node}:8085", "node-1", None) shouldBe Some("node-1:8085")
-    SlurmUnitAddress.resolve("{node}.hpc.example.edu:9000", "n2", Some("10.0.0.2")) shouldBe
+    SlurmUnitAddress.resolve("{node}:8085", running()) shouldBe Some("n2:8085")
+    SlurmUnitAddress.resolve("{node}.hpc.example.edu:9000", running(Some("10.0.0.2"))) shouldBe
       Some("n2.hpc.example.edu:9000")
   }
 
-  it should "substitute the node's address, and give none until it is known" in {
-    SlurmUnitAddress.resolve("{address}:8085", "n2", Some("10.0.0.2")) shouldBe
-      Some("10.0.0.2:8085")
-    SlurmUnitAddress.resolve("{address}:8085", "n2", None) shouldBe None
+  it should "substitute the node's or container's address, and give none until it is known" in {
+    val known = running(Some("10.0.0.2"), Some("10.1.0.64"))
+    SlurmUnitAddress.resolve("{address}:8085", known) shouldBe Some("10.0.0.2:8085")
+    SlurmUnitAddress.resolve("{container}:8085", known) shouldBe Some("10.1.0.64:8085")
+    SlurmUnitAddress.resolve("{address}:8085", running()) shouldBe None
+    SlurmUnitAddress.resolve("{container}:8085", running(Some("10.0.0.2"))) shouldBe None
+  }
+
+  "SlurmUnitAddress.published" should "accept only an address, alone" in {
+    SlurmUnitAddress.published("texera-cu-address=10.1.0.64") shouldBe Some("10.1.0.64")
+    Seq(
+      "",
+      "10.1.0.64",
+      "texera-cu-address=",
+      "texera-cu-address=evil.example",
+      "texera-cu-address=10.1.0.64:80/x",
+      "note texera-cu-address=10.1.0.64"
+    ).foreach(comment => SlurmUnitAddress.published(comment) shouldBe None)
+  }
+
+  // A job's user can set its comment, but not its AdminComment.
+  "lookupJob" should "read the container's address from the job's AdminComment alone" in {
+    val (client, requests) = clientAnswering(
+      ok(
+        """{"jobs":[{"job_state":["RUNNING"],"batch_host":"node-1","state_reason":"None",
+          |"comment":"texera-cu-address=10.9.9.9",
+          |"admin_comment":"texera-cu-address=10.1.0.64"}]}""".stripMargin
+      )
+    )
+    client.lookupJob(4L) shouldBe SlurmJobFound(
+      SlurmJobSnapshot(Set("RUNNING"), Some("node-1"), None, None, Some("10.1.0.64"))
+    )
+    requests() should have length 1
   }
 
   private val nodeBody =

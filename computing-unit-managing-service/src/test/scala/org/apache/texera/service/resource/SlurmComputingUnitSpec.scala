@@ -41,7 +41,6 @@ import org.apache.texera.service.util.{
   SlurmRequestFailure,
   SlurmRestClient,
   SlurmTokenRejected,
-  SlurmUnitContainer,
   UnixSocketHttpResponse
 }
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach, LoneElement}
@@ -93,8 +92,6 @@ class SlurmComputingUnitSpec
     var lookupOf: Map[String, () => UnixSocketHttpResponse] = Map.empty
     var cancel: () => UnixSocketHttpResponse =
       () => UnixSocketHttpResponse(200, """{"status":[],"errors":[],"warnings":[]}""")
-    // A node's NodeAddr, which Slurm reports as its name when none is configured.
-    var nodeAddressOf: Map[String, String] = Map.empty
 
     val client = new SlurmRestClient(
       (method, path, body, headers) => {
@@ -105,24 +102,24 @@ class SlurmComputingUnitSpec
           case "POST" =>
             submitted += Json.parse(body.get).as[JsObject]
             submit()
-          case "GET" if path.contains("/node/") =>
-            val address = nodeAddressOf.getOrElse(last, last)
-            UnixSocketHttpResponse(200, s"""{"nodes":[{"name":"$last","address":"$address"}]}""")
           case "GET" => lookupOf.getOrElse(last, lookup)()
           case _     => cancel()
         }
       },
-      "v0.0.42",
-      nodeAddresses = true
+      "v0.0.42"
     )
   }
 
-  private def job(state: String, host: String = "", reason: String = "None") =
+  /** A job whose container, once it has a node, is at the address the prolog published for it. */
+  private def job(state: String, address: String = "", reason: String = "None") = {
+    val node = if (state == "PENDING") "" else "node-1"
+    val published = if (address.isEmpty) "" else s"texera-cu-address=$address"
     UnixSocketHttpResponse(
       200,
-      s"""{"jobs":[{"job_state":["$state"],"batch_host":"$host","state_reason":"$reason"}],
-         |"errors":[],"warnings":[]}""".stripMargin
+      s"""{"jobs":[{"job_state":["$state"],"batch_host":"$node","state_reason":"$reason",
+         |"admin_comment":"$published"}],"errors":[],"warnings":[]}""".stripMargin
     )
+  }
   private val jobGone = UnixSocketHttpResponse(
     404,
     """{"jobs":[],"errors":[{"error_number":2017,"error":"Invalid job id specified"}]}"""
@@ -139,7 +136,6 @@ class SlurmComputingUnitSpec
       (_, _) => (),
       enabled,
       template,
-      SlurmUnitContainer.parse("docker", "registry.example/cu:1", "Always"),
       fake.client,
       Map("S3" -> "from-manager", "JDBC" -> "jdbc:manager")
     )
@@ -218,22 +214,20 @@ class SlurmComputingUnitSpec
     (Json.parse(unit.getResource) \ "slurmJobId").as[Long] shouldBe 101L
   }
 
-  // The gateway refuses a unit with no recorded address, which is right until it has a node.
-
-  it should "give a job JSON without a script one that runs the unit's image" in {
+  it should "give a job JSON without a script one that hands the unit its environment" in {
     resource(template = """{"job":{"partition":"debug","environment":["PATH=/usr/bin"]}}""")
       .createWorkflowComputingUnit(params(), owner)
 
     val script = (slurm.submitted.head \ "job" \ "script").as[String]
-    script should include("docker run --rm --name \"$name\" --network host --pull always")
-    script should include("-e JDBC")
-    script should include("-e S3")
-    script should include("-e USER_JWT_TOKEN")
-    script should include("-e TEXERA_CU_ID")
-    script should not include "-e PATH"
+    val forwarded = script.linesIterator
+      .collectFirst { case s"for texera_name in $names; do" => names.split(" ").toSeq }
+      .getOrElse(fail("the script forwards nothing"))
+    forwarded should contain allOf ("JDBC", "S3", "USER_JWT_TOKEN", "TEXERA_CU_ID")
+    forwarded should not contain "PATH"
     script should not include "jdbc:manager"
-    script should endWith("'registry.example/cu:1' &\nwait $!\n")
   }
+
+  // The gateway refuses a unit with no recorded address, which is right until it has a node.
   it should "report a queued job as Pending with no address, and say what it waits for" in {
     val created = resource().createWorkflowComputingUnit(params(), owner)
     created.status shouldBe "Pending"
@@ -243,11 +237,11 @@ class SlurmComputingUnitSpec
   }
 
   it should "record the address at once if the job started immediately" in {
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val created = resource().createWorkflowComputingUnit(params(), owner)
     created.status shouldBe "Running"
-    created.computingUnit.getUri shouldBe "node-1:8085"
-    stored(created).getUri shouldBe "node-1:8085"
+    created.computingUnit.getUri shouldBe "10.0.0.1:8085"
+    stored(created).getUri shouldBe "10.0.0.1:8085"
   }
 
   it should "leave no row behind when Slurm refuses the job" in {
@@ -306,34 +300,40 @@ class SlurmComputingUnitSpec
 
   it should "record the address once the job runs, without losing the job id" in {
     val created = resource().createWorkflowComputingUnit(params(), owner)
-    slurm.lookup = () => job("RUNNING", host = "node-7")
+    slurm.lookup = () => job("RUNNING", "10.0.0.7")
 
     val listed = resource().listComputingUnits(owner).loneElement
     listed.status shouldBe "Running"
-    listed.computingUnit.getUri shouldBe "node-7:8085"
+    listed.computingUnit.getUri shouldBe "10.0.0.7:8085"
 
     val unit = stored(created)
-    unit.getUri shouldBe "node-7:8085"
-    (Json.parse(unit.getResource) \ "nodeAddresses").as[Seq[String]] shouldBe Seq("node-7:8085")
+    unit.getUri shouldBe "10.0.0.7:8085"
+    (Json.parse(unit.getResource) \ "nodeAddresses").as[Seq[String]] shouldBe Seq("10.0.0.7:8085")
     (Json.parse(unit.getResource) \ "slurmJobId").as[Long] shouldBe 101L
   }
 
-  it should "route to the address Slurm reaches the node at, which need not be its name" in {
+  // Slurm can report a job as running before its prolog has published the container's address.
+  it should "keep a running job's unit Pending until its container has an address" in {
     val created = resource().createWorkflowComputingUnit(params(), owner)
-    slurm.lookup = () => job("RUNNING", host = "node-7")
-    slurm.nodeAddressOf = Map("node-7" -> "10.0.0.7")
+    slurm.lookup = () => job("RUNNING")
 
-    resource().listComputingUnits(owner).loneElement.computingUnit.getUri shouldBe "10.0.0.7:8085"
+    val waiting = resource().listComputingUnits(owner).loneElement
+    waiting.status shouldBe "Pending"
+    waiting.statusReason.get should include("address")
+    stored(created).getUri shouldBe ""
+
+    slurm.lookup = () => job("RUNNING", "10.0.0.7")
+    resource().listComputingUnits(owner).loneElement.status shouldBe "Running"
     stored(created).getUri shouldBe "10.0.0.7:8085"
   }
 
   it should "follow a job requeued onto another node" in {
     val created = resource().createWorkflowComputingUnit(params(), owner)
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     resource().listComputingUnits(owner)
-    slurm.lookup = () => job("RUNNING", host = "node-2")
+    slurm.lookup = () => job("RUNNING", "10.0.0.2")
     resource().listComputingUnits(owner)
-    stored(created).getUri shouldBe "node-2:8085"
+    stored(created).getUri shouldBe "10.0.0.2:8085"
   }
 
   it should "show a job that ended as Failed with why, until Slurm forgets it" in {
@@ -385,19 +385,19 @@ class SlurmComputingUnitSpec
       .statusReason shouldBe None
   }
 
-  // Computing units bind fixed ports, so a node hosts one. The gateway routes on the recorded
-  // address alone, so a second job's seconds alive on that node must not send its user to the
-  // first user's unit.
+  // Addresses are reused, and a unit can hold one after its container is gone. The gateway routes on
+  // the recorded address alone, so two units must never hold the same one: one of their users would
+  // reach the other's unit.
   private def jobIdOf(unit: DashboardWorkflowComputingUnit): String =
     (Json.parse(stored(unit).getResource) \ "slurmJobId").as[Long].toString
 
   private lazy val other = new SessionUser(user(1003))
 
-  "a job on a node another unit holds" should "get no address, and stay Pending saying why" in {
+  "a job with an address another unit holds" should "get no address, and stay Pending saying why" in {
     new UserDao(getDSLContext.configuration()).merge(other.getUser)
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val first = resource().createWorkflowComputingUnit(params("first"), owner)
-    first.computingUnit.getUri shouldBe "node-1:8085"
+    first.computingUnit.getUri shouldBe "10.0.0.1:8085"
 
     val second = resource().createWorkflowComputingUnit(params("second"), other)
 
@@ -414,7 +414,7 @@ class SlurmComputingUnitSpec
 
   it should "take the address once the holder is terminated" in {
     new UserDao(getDSLContext.configuration()).merge(other.getUser)
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val first = resource().createWorkflowComputingUnit(params("first"), owner)
     val second = resource().createWorkflowComputingUnit(params("second"), other)
 
@@ -422,27 +422,27 @@ class SlurmComputingUnitSpec
     val listed = resource().listComputingUnits(other).loneElement
 
     listed.status shouldBe "Running"
-    stored(second).getUri shouldBe "node-1:8085"
+    stored(second).getUri shouldBe "10.0.0.1:8085"
   }
 
   // Its owner may be offline, with nothing polling that unit's row to notice the job ended.
   it should "take the address from a holder whose job has ended" in {
     new UserDao(getDSLContext.configuration()).merge(other.getUser)
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val first = resource().createWorkflowComputingUnit(params("first"), owner)
     val second = resource().createWorkflowComputingUnit(params("second"), other)
 
     Seq[() => UnixSocketHttpResponse](() => job("TIMEOUT"), () => jobGone).foreach { holderJob =>
       slurm.lookupOf = Map(jobIdOf(first) -> holderJob)
       resource().listComputingUnits(other).loneElement.status shouldBe "Running"
-      stored(second).getUri shouldBe "node-1:8085"
+      stored(second).getUri shouldBe "10.0.0.1:8085"
       stored(first).getUri shouldBe ""
 
       // Back to the contested state for the next holder state.
       slurm.lookupOf = Map.empty
       dao.update({
         val unit = stored(first)
-        unit.setUri("node-1:8085")
+        unit.setUri("10.0.0.1:8085")
         unit
       })
       dao.update({
@@ -455,7 +455,7 @@ class SlurmComputingUnitSpec
 
   it should "stay away from the address while the holder cannot be checked" in {
     new UserDao(getDSLContext.configuration()).merge(other.getUser)
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val first = resource().createWorkflowComputingUnit(params("first"), owner)
     val second = resource().createWorkflowComputingUnit(params("second"), other)
 
@@ -464,11 +464,11 @@ class SlurmComputingUnitSpec
     )
     resource().listComputingUnits(other).loneElement.status shouldBe "Pending"
     stored(second).getUri shouldBe ""
-    stored(first).getUri shouldBe "node-1:8085"
+    stored(first).getUri shouldBe "10.0.0.1:8085"
   }
 
   "a job that stops running" should "give up its address, when requeued" in {
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val created = resource().createWorkflowComputingUnit(params(), owner)
 
     slurm.lookup = () => job("PENDING", reason = "BeginTime")
@@ -482,7 +482,7 @@ class SlurmComputingUnitSpec
   }
 
   it should "give up its address when it ends, but keep the row showing why" in {
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val created = resource().createWorkflowComputingUnit(params(), owner)
 
     slurm.lookup = () => job("FAILED")
@@ -494,22 +494,22 @@ class SlurmComputingUnitSpec
 
   // An unanswered lookup says nothing about the job, so a running unit keeps being reachable.
   it should "keep its address while Slurm cannot answer" in {
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val created = resource().createWorkflowComputingUnit(params(), owner)
     slurm.lookup = () => throw new IOException("Connection refused")
     resource().listComputingUnits(owner).loneElement.status shouldBe "Unknown"
-    stored(created).getUri shouldBe "node-1:8085"
+    stored(created).getUri shouldBe "10.0.0.1:8085"
   }
 
   "getComputingUnitInfo" should "record the address, as the frontend polls only this once selected" in {
     val created = resource().createWorkflowComputingUnit(params(), owner)
-    slurm.lookup = () => job("RUNNING", host = "node-3")
+    slurm.lookup = () => job("RUNNING", "10.0.0.3")
 
     val info = resource().getComputingUnitInfo(created.computingUnit.getCuid, owner)
 
     info.status shouldBe "Running"
-    info.computingUnit.getUri shouldBe "node-3:8085"
-    stored(created).getUri shouldBe "node-3:8085"
+    info.computingUnit.getUri shouldBe "10.0.0.3:8085"
+    stored(created).getUri shouldBe "10.0.0.3:8085"
   }
 
   // Reading a unit its owner already terminated must not rewrite why it ended.
@@ -564,7 +564,7 @@ class SlurmComputingUnitSpec
 
   it should "free a terminated unit's address for a later job on that node" in {
     new UserDao(getDSLContext.configuration()).merge(other.getUser)
-    slurm.lookup = () => job("RUNNING", host = "node-1")
+    slurm.lookup = () => job("RUNNING", "10.0.0.1")
     val first = resource().createWorkflowComputingUnit(params("first"), owner)
     resource().terminateComputingUnit(first.computingUnit.getCuid, owner)
     resource().createWorkflowComputingUnit(params("later"), other).status shouldBe "Running"
@@ -581,13 +581,13 @@ class SlurmComputingUnitSpec
 
   "the admin listing" should "reconcile and report Slurm units like the owner's listing" in {
     val created = resource().createWorkflowComputingUnit(params(), owner)
-    slurm.lookup = () => job("RUNNING", host = "node-9")
+    slurm.lookup = () => job("RUNNING", "10.0.0.9")
 
     val listed =
       new AdminComputingUnitResource(slurm.client).listAllComputingUnits(admin).loneElement
 
     listed.status shouldBe "Running"
-    stored(created).getUri shouldBe "node-9:8085"
+    stored(created).getUri shouldBe "10.0.0.9:8085"
 
     slurm.lookup = () => jobGone
     new AdminComputingUnitResource(slurm.client).listAllComputingUnits(admin) shouldBe empty
