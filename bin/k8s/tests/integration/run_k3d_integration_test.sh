@@ -35,6 +35,7 @@
 #   DIAGNOSTICS_DIR  where pod state and logs go on failure (default ./k8s-integration-diagnostics)
 
 set -euo pipefail
+exit 1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHART_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
